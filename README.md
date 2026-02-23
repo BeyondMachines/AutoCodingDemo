@@ -54,18 +54,88 @@ The application strictly follows Twelve-Factor App principles. All configuration
 - **Input Validation:** All incoming data is validated against strict schemas before reaching the service layer. This prevents SQL injection, XSS, and type-confusion attacks.
 - **Authentication:** Stateless JWT-based authentication with short-lived access tokens and secure, HTTP-only refresh tokens.
 
-## 5. Deployment & Setup
+## 5. Prerequisites
 
-### Local Development
-1. Clone the repository.
-2. Create a `.env` file based on `.env.example`.
-3. Run `docker-compose up -d` to start required services (DB, Redis).
-4. Install dependencies: `pip install -r requirements.txt` or `npm install`.
-5. Initialize the database: `alembic upgrade head` or `npx prisma migrate dev`.
-6. Start the server: `python src/main.py`.
+Before setting up the local development environment, ensure the following software is installed:
 
-### Production Checklist
+- **Git:** Latest version for version control.
+- **Docker & Docker Compose V2:** Required for running the database and caching layers.
+- **Language Runtime:**
+  - **Python:** Version 3.11 or higher.
+  - **Node.js:** Version 20.x (LTS) or higher.
+- **PostgreSQL Client:** (Optional) To interact with the database directly.
+
+## 6. Installation
+
+Follow these steps to set up the application locally:
+
+### 1. Clone the Repository
+```bash
+git clone https://github.com/your-organization/project-name.git
+cd project-name
+```
+
+### 2. Configure Environment Variables
+Copy the example environment file and update the values with your local configuration.
+```bash
+cp .env.example .env
+```
+*Note: Ensure `SECRET_KEY` is a high-entropy string and `APP_DEBUG` is set to `True` only for local development.*
+
+### 3. Install Dependencies
+**For Python:**
+```bash
+# Create a virtual environment
+python -m venv venv
+
+# Activate the virtual environment
+# On macOS/Linux:
+source venv/bin/activate
+# On Windows:
+.\venv\Scripts\activate
+
+# Install requirements
+pip install --upgrade pip
+pip install -r requirements.txt
+```
+
+**For Node.js:**
+```bash
+npm install
+```
+
+### 4. Start Infrastructure Services
+Use Docker Compose to spin up the required PostgreSQL and Redis instances.
+```bash
+docker-compose up -d
+```
+
+### 5. Initialize the Database
+Apply migrations to set up the database schema.
+**Python (Alembic):**
+```bash
+alembic upgrade head
+```
+**Node.js (Prisma):**
+```bash
+npx prisma migrate dev
+```
+
+### 6. Run the Application
+**Python:**
+```bash
+python src/main.py
+```
+**Node.js:**
+```bash
+npm run dev
+```
+
+The application should now be accessible at `http://localhost:8000` (or the port specified in your `.env`).
+
+## 7. Production Checklist
 - Ensure `APP_DEBUG` is set to `False`.
 - Verify all external service connections use TLS/SSL.
 - Audit the `.env` file for high-entropy secrets.
 - Check that the application is running as a non-root user within the container.
+- Ensure health checks are configured for both API and Worker processes.
