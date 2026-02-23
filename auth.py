@@ -1,39 +1,50 @@
-from flask import Blueprint, request, jsonify
-from werkzeug.security import generate_password_hash
-import sqlite3
+import jwt
+import datetime
+from flask import Flask, request, jsonify
 
-auth_bp = Blueprint('auth', __name__)
-DATABASE = 'database.db'
+app = Flask(__name__)
+app.config['SECRET_KEY'] = 'your-production-secret-key'
 
-def get_db_connection():
-    conn = sqlite3.connect(DATABASE)
-    conn.row_factory = sqlite3.Row
-    return conn
+# Mock user database for demonstration
+USERS = {
+    "admin": {"password": "password123", "user_id": "user-123"}
+}
 
-@auth_bp.route('/register', methods=['POST'])
-def register():
-    data = request.get_json()
+@app.route('/login', methods=['POST'])
+def login():
+    """
+    Authenticates a user and returns a JWT token.
+    """
+    auth_data = request.get_json()
 
-    if not data or not data.get('username') or not data.get('password'):
-        return jsonify({"error": "Username and password are required"}), 400
+    if not auth_data or not auth_data.get('username') or not auth_data.get('password'):
+        return jsonify({"message": "Missing username or password"}), 400
 
-    username = data.get('username')
-    password = data.get('password')
-    hashed_password = generate_password_hash(password)
+    username = auth_data.get('username')
+    password = auth_data.get('password')
 
-    db = get_db_connection()
-    try:
-        db.execute(
-            'INSERT INTO users (username, password) VALUES (?, ?)',
-            (username, hashed_password)
+    user = USERS.get(username)
+
+    if user and user['password'] == password:
+        # Create token payload
+        payload = {
+            'user_id': user['user_id'],
+            'exp': datetime.datetime.utcnow() + datetime.timedelta(hours=24),
+            'iat': datetime.datetime.utcnow()
+        }
+
+        # Generate signed token
+        token = jwt.encode(
+            payload, 
+            app.config['SECRET_KEY'], 
+            algorithm='HS256'
         )
-        db.commit()
-    except sqlite3.IntegrityError:
-        return jsonify({"error": "Username already exists"}), 409
-    except sqlite3.OperationalError:
-        # Handle case where table might not exist yet
-        return jsonify({"error": "Database configuration error"}), 500
-    finally:
-        db.close()
 
-    return jsonify({"message": "User registered successfully"}), 201
+        return jsonify({
+            'token': token
+        }), 200
+
+    return jsonify({"message": "Invalid credentials"}), 401
+
+if __name__ == '__main__':
+    app.run(debug=True)
