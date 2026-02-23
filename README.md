@@ -168,10 +168,68 @@ curl -X POST http://localhost:8000/api/v1/auth/login \
 - Swagger UI: `http://localhost:8000/docs`
 - ReDoc: `http://localhost:8000/redoc`
 
-## 7. Production Checklist
+## 7. Testing
+
+The test suite is divided into unit, integration, and security/linting checks.
+
+### Running Tests (Python)
+```bash
+# Unit & Integration Tests
+pytest
+
+# Test with Coverage
+pytest --cov=src tests/
+
+# Linting & Security Analysis
+ruff check .
+bandit -r src/
+```
+
+### Running Tests (Node.js)
+```bash
+# Unit & Integration Tests
+npm test
+
+# Test with Coverage
+npm run test:cov
+
+# Linting & Security Analysis
+npm run lint
+npm audit
+```
+
+### Automated Testing via Docker
+To ensure environment parity, you can run tests inside a container:
+```bash
+docker-compose run --rm api pytest
+```
+
+## 8. Contributing & Issue Reporting
+
+### Reporting Issues
+- Use the GitHub Issue tracker.
+- Describe the bug or feature request clearly.
+- For security vulnerabilities, **do not** open a public issue. Please refer to our Security Policy or email `security@example.com`.
+
+### Development Workflow
+1. **Fork the repository** and create your branch from `main`.
+2. **Implement your changes**, ensuring they adhere to the architecture described in Section 2.
+3. **Write or update tests** to cover your changes.
+4. **Run the linting/security tools** to ensure no regressions.
+5. **Submit a Pull Request** with a detailed description of the changes.
+
+### Coding Standards
+- All code must pass linting (Ruff/ESLint).
+- All new features must include unit tests.
+- Maintain a minimum of 80% code coverage.
+- Use type hints (Python) or TypeScript (Node.js) where applicable.
+
+## 9. Production Checklist
 - [ ] `APP_DEBUG` is set to `False`.
 - [ ] `SECRET_KEY` rotated and generated with high entropy.
 - [ ] Database accessible only via VPC/Internal network.
 - [ ] Non-root user configured in `Dockerfile`.
 - [ ] Resource limits (CPU/Memory) defined in container orchestration.
 - [ ] Monitoring and logging (Sentry/ELK) initialized.
+- [ ] TLS/SSL certificates valid and enforced for all endpoints.
+- [ ] Dependency audit completed (`bandit`, `npm audit`, `snyk`).
