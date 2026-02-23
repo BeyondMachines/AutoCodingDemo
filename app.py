@@ -1,7 +1,8 @@
 import os
 from flask import Flask, jsonify
-from flask_limiter import Limiter
+from flask_limiter import Limiter, RateLimitExceeded
 from flask_limiter.util import get_remote_address
+from marshmallow import ValidationError
 
 # Initialize extension object
 limiter = Limiter(
@@ -38,9 +39,23 @@ def create_app():
         """Public health check endpoint with global rate limiting."""
         return jsonify({"status": "healthy"}), 200
 
-    @app.errorhandler(429)
-    def ratelimit_handler(e):
-        """Custom error handler for rate limit exceedance."""
+    @app.errorhandler(ValidationError)
+    def handle_marshmallow_validation(e):
+        """
+        Global handler for Marshmallow ValidationError.
+        Returns a 400 Bad Request with standardized validation details.
+        """
+        return jsonify({
+            "error": "Validation error",
+            "messages": e.messages
+        }), 400
+
+    @app.errorhandler(RateLimitExceeded)
+    def handle_rate_limit_exceeded(e):
+        """
+        Global handler for Flask-Limiter RateLimitExceeded.
+        Returns a 429 Too Many Requests response.
+        """
         return jsonify({
             "error": "Rate limit exceeded",
             "message": str(e.description)
