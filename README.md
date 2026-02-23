@@ -107,7 +107,68 @@ The application strictly follows Twelve-Factor App principles. Configuration is 
    npx prisma migrate dev
    ```
 
-## 6. Production Checklist
+## 6. Usage & Execution
+
+### Starting the API Server
+Ensure your `.env` file is configured before starting.
+
+**Python (Development):**
+```bash
+uvicorn src.main:app --host 0.0.0.0 --port 8000 --reload
+```
+
+**Node.js (Development):**
+```bash
+npm run dev
+```
+
+**Docker (Recommended):**
+```bash
+docker-compose up api
+```
+
+### Running Background Workers
+The worker processes tasks from the Redis queue.
+
+**Python (Celery):**
+```bash
+celery -A src.worker worker --loglevel=info
+```
+
+**Node.js (BullMQ):**
+```bash
+npm run worker
+```
+
+### CLI Tools & Maintenance
+Utility scripts for administrative tasks are located in the `scripts/` directory.
+
+**Create Superuser (Python Example):**
+```bash
+python scripts/create_admin.py --email admin@example.com
+```
+
+### API Interaction Examples
+
+**Health Check:**
+```bash
+curl -X GET http://localhost:8000/health
+```
+*Response:* `{"status": "healthy", "version": "1.0.0"}`
+
+**Authentication (Login):**
+```bash
+curl -X POST http://localhost:8000/api/v1/auth/login \
+     -H "Content-Type: application/json" \
+     -d '{"email": "user@example.com", "password": "securepassword123"}'
+```
+*Response:* `{"access_token": "eyJhbG...", "token_type": "bearer"}`
+
+**Documentation Access:**
+- Swagger UI: `http://localhost:8000/docs`
+- ReDoc: `http://localhost:8000/redoc`
+
+## 7. Production Checklist
 - [ ] `APP_DEBUG` is set to `False`.
 - [ ] `SECRET_KEY` rotated and generated with high entropy.
 - [ ] Database accessible only via VPC/Internal network.
