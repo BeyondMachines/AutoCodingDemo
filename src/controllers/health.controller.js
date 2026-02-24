@@ -1,9 +1,12 @@
 /**
  * Health check controller to verify service availability.
  * Provides basic system status, current timestamp, and application version.
+ * Verifies connectivity with the primary database.
  */
 
-const getHealth = (req, res) => {
+const db = require('../config/db');
+
+const getHealth = async (req, res) => {
   const healthStatus = {
     status: 'ok',
     timestamp: new Date().toISOString(),
@@ -11,9 +14,13 @@ const getHealth = (req, res) => {
   };
 
   try {
+    // Perform a simple heartbeat check to verify database connectivity
+    await db.query('SELECT 1');
+
     return res.status(200).json(healthStatus);
   } catch (error) {
-    // In a production environment, errors would be logged to a secure logging service
+    // Return 503 Service Unavailable if the database is unreachable
+    // In a production environment, this error should also be logged to a monitoring service
     return res.status(503).json({
       status: 'error',
       message: 'Service Unavailable',
