@@ -22,17 +22,21 @@ cd your-repo
 
 ### 2. Environment Configuration
 
-The application relies on environment variables for configuration. Never hardcode secrets or credentials.
+The application relies on environment variables for configuration. Never hardcode secrets, API keys, or credentials in the source code or documentation.
 
 1. Copy the example configuration file:
    ```bash
    cp .env.example .env
    ```
 2. Edit `.env` and provide values for the following keys:
-   - `DATABASE_URL`: Your local database connection string.
-   - `SECRET_KEY`: A strong, random string for session signing.
-   - `DEBUG`: Set to `False` for production-like behavior (default).
+   - `DATABASE_URL`: Your local database connection string (e.g., `postgresql://user:password@localhost:5432/dbname`).
+   - `SECRET_KEY`: A strong, random string for session signing. Use a tool like `openssl rand -hex 32` to generate one.
+   - `SIDEKIQ_SECRET`: A secure, rotated secret key for background job processing.
+   - `GENERIC_API_KEY`: Your service provider API key.
+   - `DEBUG`: Set to `False` for production-like behavior.
    - `FLASK_ENV`: Set to `development` for local work.
+
+*Note: If any secrets were previously committed to version control, they must be considered compromised and rotated immediately.*
 
 ### 3. Backend Setup (Python)
 
@@ -61,22 +65,34 @@ npm install
 npm run dev
 ```
 
-### 5. Running the Application
+### 5. Application Entry Point
 
-After configuration and installation, start the development server:
+To start the application from the command line, use the following commands from the project root:
 
+**Backend (Python):**
 ```bash
-flask run
+python src/app.py
+```
+
+**Frontend (Node.js):**
+```bash
+npm start
 ```
 
 The application will be accessible at `http://localhost:5000`.
 
 ## Security Standards
 
-- **Secrets**: Do not commit `.env` files to version control.
-- **Debug Mode**: Ensure `DEBUG=False` in any environment accessible over a network.
-- **Input Validation**: All new endpoints must implement strict input validation using schemas (e.g., Marshmallow or Pydantic).
-- **Passwords**: Use the provided utility functions which utilize `scrypt` or `bcrypt` for hashing. Never store plain-text passwords.
+- **Secrets Management**: Use `os.environ.get()` to access configuration. Never commit `.env` files to version control.
+- **Pre-commit Hooks**: To prevent accidental commitment of secrets, this repository uses `gitleaks`. Install and enable the pre-commit hooks:
+  ```bash
+  pip install pre-commit
+  pre-commit install
+  ```
+- **Debug Mode**: The application must run with `debug=False` in any environment accessible over a network to prevent information disclosure.
+- **Input Validation**: All API endpoints must implement strict input validation using schemas (e.g., Marshmallow or Pydantic) before processing any data.
+- **Passwords**: Use `werkzeug.security.generate_password_hash` and `check_password_hash` for password management. Use default hashing parameters (do not specify a `method=` parameter) to allow the library to use the strongest available algorithm.
+- **Access Control**: Ensure all sensitive routes are protected by authentication middleware.
 
 ## Testing
 
