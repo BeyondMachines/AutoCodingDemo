@@ -1,6 +1,7 @@
 import os
 import uuid
 import logging
+import shutil
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import BinaryIO, Optional
@@ -13,15 +14,22 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 # Configuration from environment variables
-STORAGE_TYPE = os.getenv("STORAGE_TYPE", "local").lower()
-LOCAL_STORAGE_PATH = os.getenv("LOCAL_STORAGE_PATH", "storage/uploads")
-S3_BUCKET_NAME = os.getenv("S3_BUCKET_NAME")
-S3_ACCESS_KEY = os.getenv("S3_ACCESS_KEY")
-S3_SECRET_KEY = os.getenv("S3_SECRET_KEY")
-S3_REGION = os.getenv("S3_REGION", "us-east-1")
-S3_ENDPOINT_URL = os.getenv("S3_ENDPOINT_URL")  # For S3-compatible storage like MinIO
+STORAGE_TYPE = os.environ.get("STORAGE_TYPE", "local").lower()
+LOCAL_STORAGE_PATH = os.environ.get("LOCAL_STORAGE_PATH", "storage/uploads")
+S3_BUCKET_NAME = os.environ.get("S3_BUCKET_NAME")
+S3_ACCESS_KEY = os.environ.get("S3_ACCESS_KEY")
+S3_SECRET_KEY = os.environ.get("S3_SECRET_KEY")
+S3_REGION = os.environ.get("S3_REGION", "us-east-1")
+S3_ENDPOINT_URL = os.environ.get("S3_ENDPOINT_URL")
 
 ALLOWED_EXTENSIONS = {".pdf", ".jpg", ".png"}
+
+# Magic byte signatures for content validation
+SIGNATURES = {
+    ".pdf": b"\x25\x50\x44\x46",
+    ".jpg": b"\xff\xd8\xff",
+    ".png": b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a"
+}
 
 class StorageError(Exception):
     """Base exception for storage operations."""
@@ -31,6 +39,27 @@ class ValidationError(StorageError):
     """Raised when file validation fails."""
     pass
 
+def validate_file_content(file_data: BinaryIO, extension: str) -> None:
+    """Checks magic bytes of the file to verify content matches the extension."""
+    expected_signature = SIGNATURES.get(extension)
+    if not expected_signature:
+        raise ValidationError(f"No verification signature for extension: {extension}")
+
+    try:
+        # Read a small chunk for signature verification
+        header = file_data.read(len(expected_signature))
+        # Ensure the stream pointer is reset for the actual storage operation
+        file_data.seek(0)
+        
+        if not header.startswith(expected_signature):
+            logger.warning(f"File content mismatch for extension {extension}")
+            raise ValidationError(f"File content does not match the expected extension {extension}")
+    except Exception as e:
+        if isinstance(e, ValidationError):
+            raise
+        logger.error(f"Error validating file content: {e}")
+        raise ValidationError("Could not verify file integrity.")
+
 class StorageProvider(ABC):
     @abstractmethod
     def save(self, file_data: BinaryIO, filename: str) -> str:
@@ -39,6 +68,7 @@ class StorageProvider(ABC):
 
 class LocalStorageProvider(StorageProvider):
     def __init__(self, base_path: str):
+        # Resolve path to ensure it is absolute and sanitized
         self.base_path = Path(base_path).resolve()
         self._ensure_dir()
 
@@ -52,12 +82,18 @@ class LocalStorageProvider(StorageProvider):
     def save(self, file_data: BinaryIO, filename: str) -> str:
         # Prevent path traversal by using only the basename
         safe_filename = os.path.basename(filename)
-        file_path = self.base_path / safe_filename
+        file_path = (self.base_path / safe_filename).resolve()
+        
+        # Verify the resolved path is still within the intended base directory
+        if not str(file_path).startswith(str(self.base_path)):
+            raise ValidationError("Security violation: Invalid storage path.")
         
         try:
+            # Use streaming chunk-based writing to prevent memory exhaustion (DoS)
             with open(file_path, "wb") as f:
-                f.write(file_data.read())
-            return str(file_path)
+                shutil.copyfileobj(file_data, f, length=65536)
+            # Return only the safe filename to prevent information exposure of internal paths
+            return safe_filename
         except OSError as e:
             logger.error(f"Failed to save file locally: {e}")
             raise StorageError("Could not save file to disk.")
@@ -78,16 +114,20 @@ class S3StorageProvider(StorageProvider):
 
     def save(self, file_data: BinaryIO, filename: str) -> str:
         try:
+            # boto3 upload_fileobj handles streaming internally to prevent memory exhaustion
             self.s3_client.upload_fileobj(file_data, self.bucket, filename)
-            return f"s3://{self.bucket}/{filename}"
+            # Return the S3 object key as the identifier
+            return filename
         except ClientError as e:
             logger.error(f"S3 upload error: {e}")
-            raise StorageError("Could not save file to S3.")
+            raise StorageError("Could not save file to S3 storage.")
 
 def validate_extension(filename: str) -> str:
     """Validates the extension and returns it in lowercase."""
-    _, ext = os.path.splitext(filename)
-    ext = ext.lower()
+    if not filename:
+        raise ValidationError("Filename is required.")
+        
+    ext = Path(filename).suffix.lower()
     if ext not in ALLOWED_EXTENSIONS:
         raise ValidationError(f"Unsupported file extension: {ext}. Allowed: {ALLOWED_EXTENSIONS}")
     return ext
@@ -106,15 +146,21 @@ def get_storage_provider() -> StorageProvider:
 
 def save_file(file_data: BinaryIO, original_filename: str) -> str:
     """
-    Main utility function to validate and save a file.
+    Main utility function to validate and save a file securely.
     :param file_data: Binary stream of the file
     :param original_filename: The name of the file being uploaded
-    :return: Path or identifier of the saved file
+    :return: Sanitized identifier of the saved file
     """
     if not file_data:
         raise ValidationError("File data is empty.")
 
+    # 1. Validate extension and generate unique secure name
     unique_name = generate_unique_filename(original_filename)
+    extension = Path(unique_name).suffix.lower()
+
+    # 2. Validate actual file content (magic bytes) to prevent masquerading
+    validate_file_content(file_data, extension)
+
+    # 3. Save via configured provider
     provider = get_storage_provider()
-    
     return provider.save(file_data, unique_name)
