@@ -1,22 +1,25 @@
 import os
 from contextlib import asynccontextmanager
+from sqlalchemy.orm import Session
 from fastapi import FastAPI, Depends, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
 from src.api.v1.api import api_router
 from src.core.config import settings
-from src.api.deps import get_current_active_user
+from src.api.deps import get_current_active_user, get_db
+from src import models
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
     Handle application startup and shutdown events.
-    Ensures required directories exist. Schema migrations are handled via Alembic.
+    Ensures required directories exist with restricted permissions.
     """
-    # Ensure the upload directory exists
+    # Ensure the upload directory exists with restrictive permissions (0o700)
+    # This prevents other system users from accessing the directory.
     if not os.path.exists(settings.UPLOAD_DIR):
-        os.makedirs(settings.UPLOAD_DIR, mode=0o755, exist_ok=True)
+        os.makedirs(settings.UPLOAD_DIR, mode=0o700, exist_ok=True)
     
     yield
 
@@ -32,28 +35,37 @@ def get_application() -> FastAPI:
         lifespan=lifespan
     )
 
-    # Configure CORS middleware
+    # Configure CORS middleware with explicit methods and headers
     if settings.BACKEND_CORS_ORIGINS:
         application.add_middleware(
             CORSMiddleware,
             allow_origins=[str(origin).rstrip("/") for origin in settings.BACKEND_CORS_ORIGINS],
             allow_credentials=True,
-            allow_methods=["*"],
-            allow_headers=["*"],
+            allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"],
+            allow_headers=[
+                "Content-Type", 
+                "Authorization", 
+                "Accept", 
+                "X-Requested-With", 
+                "Access-Control-Allow-Origin"
+            ],
         )
 
     @application.get(f"{settings.API_V1_STR}/uploads/{{file_path:path}}", tags=["uploads"])
     async def serve_protected_upload(
         file_path: str,
-        current_user: any = Depends(get_current_active_user)
+        db: Session = Depends(get_db),
+        current_user: models.User = Depends(get_current_active_user)
     ):
         """
         Securely serves uploaded documents.
         - Requires authentication.
         - Prevents Path Traversal.
+        - Prevents IDOR via database ownership check.
         - Prevents Stored XSS via forced download and CSP headers.
         """
         upload_dir = os.path.abspath(settings.UPLOAD_DIR)
+        # Normalize path and prevent traversal
         requested_path = os.path.abspath(os.path.join(upload_dir, file_path))
 
         # Path Traversal Protection
@@ -61,6 +73,19 @@ def get_application() -> FastAPI:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Access denied"
+            )
+
+        # Database-backed authorization check to prevent IDOR
+        # Verify that the file exists in the database and belongs to the current user
+        db_file = db.query(models.Document).filter(
+            models.Document.file_path == file_path,
+            models.Document.owner_id == current_user.id
+        ).first()
+
+        if not db_file:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied: You do not have permission to access this file."
             )
 
         if not os.path.exists(requested_path) or not os.path.isfile(requested_path):
