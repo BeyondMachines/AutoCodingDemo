@@ -16,10 +16,12 @@ async def lifespan(app: FastAPI):
     Handle application startup and shutdown events.
     Ensures required directories exist with restricted permissions.
     """
+    # Use realpath to resolve any potential symlinks in the base directory configuration
+    upload_dir = os.path.realpath(settings.UPLOAD_DIR)
     # Ensure the upload directory exists with restrictive permissions (0o700)
     # This prevents other system users from accessing the directory.
-    if not os.path.exists(settings.UPLOAD_DIR):
-        os.makedirs(settings.UPLOAD_DIR, mode=0o700, exist_ok=True)
+    if not os.path.exists(upload_dir):
+        os.makedirs(upload_dir, mode=0o700, exist_ok=True)
     
     yield
 
@@ -27,6 +29,7 @@ def get_application() -> FastAPI:
     """
     Initialize and configure the FastAPI application with security best practices.
     """
+    # debug is set via settings, typically controlled by environment variables
     application = FastAPI(
         title=settings.PROJECT_NAME,
         version=settings.VERSION,
@@ -46,8 +49,7 @@ def get_application() -> FastAPI:
                 "Content-Type", 
                 "Authorization", 
                 "Accept", 
-                "X-Requested-With", 
-                "Access-Control-Allow-Origin"
+                "X-Requested-With"
             ],
         )
 
@@ -60,16 +62,24 @@ def get_application() -> FastAPI:
         """
         Securely serves uploaded documents.
         - Requires authentication.
-        - Prevents Path Traversal.
+        - Prevents Path Traversal via realpath and commonpath verification.
         - Prevents IDOR via database ownership check.
         - Prevents Stored XSS via forced download and CSP headers.
         """
-        upload_dir = os.path.abspath(settings.UPLOAD_DIR)
-        # Normalize path and prevent traversal
-        requested_path = os.path.abspath(os.path.join(upload_dir, file_path))
+        # Resolve symlinks and ensure absolute path for both base and requested file
+        base_upload_dir = os.path.realpath(settings.UPLOAD_DIR)
+        requested_path = os.path.realpath(os.path.join(base_upload_dir, file_path))
 
-        # Path Traversal Protection
-        if not requested_path.startswith(upload_dir):
+        # Path Traversal Protection: Verify that the resolved path is inside the base directory.
+        # os.path.commonpath is the secure way to prevent access to sibling directories.
+        try:
+            if os.path.commonpath([base_upload_dir, requested_path]) != base_upload_dir:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Access denied"
+                )
+        except ValueError:
+            # commonpath raises ValueError if paths are on different drives (Windows)
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Access denied"
