@@ -9,8 +9,7 @@ from typing import BinaryIO, Optional
 import boto3
 from botocore.exceptions import ClientError
 
-# Configure logging
-logging.basicConfig(level=logging.INFO)
+# Logging configuration (removed basicConfig to avoid interfering with global setup)
 logger = logging.getLogger(__name__)
 
 # Configuration from environment variables
@@ -21,6 +20,10 @@ S3_ACCESS_KEY = os.environ.get("S3_ACCESS_KEY")
 S3_SECRET_KEY = os.environ.get("S3_SECRET_KEY")
 S3_REGION = os.environ.get("S3_REGION", "us-east-1")
 S3_ENDPOINT_URL = os.environ.get("S3_ENDPOINT_URL")
+
+# Security policy: Max file size (default 10MB)
+MAX_FILE_SIZE_MB = int(os.environ.get("MAX_FILE_SIZE_MB", "10"))
+MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
 
 ALLOWED_EXTENSIONS = {".pdf", ".jpg", ".png"}
 
@@ -39,6 +42,22 @@ class ValidationError(StorageError):
     """Raised when file validation fails."""
     pass
 
+def validate_file_size(file_data: BinaryIO) -> None:
+    """Checks the size of the file stream to prevent Denial of Service."""
+    try:
+        file_data.seek(0, os.SEEK_END)
+        size = file_data.tell()
+        file_data.seek(0)
+        
+        if size > MAX_FILE_SIZE_BYTES:
+            logger.warning(f"File size {size} exceeds limit {MAX_FILE_SIZE_BYTES}")
+            raise ValidationError(f"File size exceeds the maximum allowed limit of {MAX_FILE_SIZE_MB}MB.")
+    except Exception as e:
+        if isinstance(e, ValidationError):
+            raise
+        logger.error(f"Error validating file size: {e}")
+        raise ValidationError("Could not verify file size.")
+
 def validate_file_content(file_data: BinaryIO, extension: str) -> None:
     """Checks magic bytes of the file to verify content matches the extension."""
     expected_signature = SIGNATURES.get(extension)
@@ -48,7 +67,7 @@ def validate_file_content(file_data: BinaryIO, extension: str) -> None:
     try:
         # Read a small chunk for signature verification
         header = file_data.read(len(expected_signature))
-        # Ensure the stream pointer is reset for the actual storage operation
+        # Ensure the stream pointer is reset for subsequent operations
         file_data.seek(0)
         
         if not header.startswith(expected_signature):
@@ -92,7 +111,6 @@ class LocalStorageProvider(StorageProvider):
             # Use streaming chunk-based writing to prevent memory exhaustion (DoS)
             with open(file_path, "wb") as f:
                 shutil.copyfileobj(file_data, f, length=65536)
-            # Return only the safe filename to prevent information exposure of internal paths
             return safe_filename
         except OSError as e:
             logger.error(f"Failed to save file locally: {e}")
@@ -100,23 +118,24 @@ class LocalStorageProvider(StorageProvider):
 
 class S3StorageProvider(StorageProvider):
     def __init__(self):
-        if not all([S3_BUCKET_NAME, S3_ACCESS_KEY, S3_SECRET_KEY]):
-            raise StorageError("S3 credentials or bucket name not configured.")
+        if not S3_BUCKET_NAME:
+            raise StorageError("S3_BUCKET_NAME is not configured.")
         
+        # If explicit keys are not provided, boto3 defaults to environment-based 
+        # discovery or IAM roles (Instance Profiles / ECS Tasks).
         self.s3_client = boto3.client(
             "s3",
-            aws_access_key_id=S3_ACCESS_KEY,
-            aws_secret_access_key=S3_SECRET_KEY,
+            aws_access_key_id=S3_ACCESS_KEY or None,
+            aws_secret_access_key=S3_SECRET_KEY or None,
             region_name=S3_REGION,
-            endpoint_url=S3_ENDPOINT_URL
+            endpoint_url=S3_ENDPOINT_URL or None
         )
         self.bucket = S3_BUCKET_NAME
 
     def save(self, file_data: BinaryIO, filename: str) -> str:
         try:
-            # boto3 upload_fileobj handles streaming internally to prevent memory exhaustion
+            # upload_fileobj handles streaming internally
             self.s3_client.upload_fileobj(file_data, self.bucket, filename)
-            # Return the S3 object key as the identifier
             return filename
         except ClientError as e:
             logger.error(f"S3 upload error: {e}")
@@ -154,13 +173,16 @@ def save_file(file_data: BinaryIO, original_filename: str) -> str:
     if not file_data:
         raise ValidationError("File data is empty.")
 
-    # 1. Validate extension and generate unique secure name
+    # 1. Validate file size (Prevent DoS)
+    validate_file_size(file_data)
+
+    # 2. Validate extension and generate unique secure name
     unique_name = generate_unique_filename(original_filename)
     extension = Path(unique_name).suffix.lower()
 
-    # 2. Validate actual file content (magic bytes) to prevent masquerading
+    # 3. Validate actual file content (magic bytes) to prevent masquerading
     validate_file_content(file_data, extension)
 
-    # 3. Save via configured provider
+    # 4. Save via configured provider
     provider = get_storage_provider()
     return provider.save(file_data, unique_name)
