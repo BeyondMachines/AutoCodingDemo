@@ -71,6 +71,20 @@ flask run
 
 The application will be accessible at `http://localhost:5000`.
 
+## Application Entry Point
+
+The primary execution script for the application is located at `src/app.py`. To start the application directly using the Python interpreter, use the following command:
+
+```bash
+python src/app.py
+```
+
+For the frontend, the entry point is managed via npm:
+
+```bash
+npm start
+```
+
 ## Security Standards
 
 - **Secrets**: Do not commit `.env` files to version control.
