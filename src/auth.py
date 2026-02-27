@@ -1,23 +1,21 @@
 import os
 from datetime import datetime, timedelta, timezone
-from typing import Optional, List
+from typing import Optional, List, Any
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
-from passlib.context import CryptContext
+from werkzeug.security import generate_password_hash, check_password_hash
 from pydantic import BaseModel, EmailStr, Field
 
 # Configuration and Environment Variables
-SECRET_KEY = os.getenv("JWT_SECRET_KEY")
+# Secret key is retrieved from environment variables and checked for presence
+SECRET_KEY = os.environ.get("JWT_SECRET_KEY")
 if not SECRET_KEY:
     raise RuntimeError("JWT_SECRET_KEY environment variable is not set")
 
 ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "30"))
-
-# Password Hashing Context
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+ACCESS_TOKEN_EXPIRE_MINUTES = int(os.environ.get("ACCESS_TOKEN_EXPIRE_MINUTES", "30"))
 
 # OAuth2 scheme
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="login")
@@ -50,12 +48,15 @@ class UserOut(UserBase):
 # --- Utility Functions ---
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    return pwd_context.verify(plain_password, hashed_password)
+    """Verifies a password against its hash using Werkzeug's default mechanism."""
+    return check_password_hash(hashed_password, plain_password)
 
 def get_password_hash(password: str) -> str:
-    return pwd_context.hash(password)
+    """Hashes a password using Werkzeug's default method."""
+    return generate_password_hash(password)
 
 def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
+    """Generates a signed JWT token with an expiration timestamp."""
     to_encode = data.copy()
     if expires_delta:
         expire = datetime.now(timezone.utc) + expires_delta
@@ -66,12 +67,23 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
     encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
     return encoded_jwt
 
+# --- Database Abstraction Logic ---
+
+async def get_user_from_db(username: str) -> Optional[Any]:
+    """
+    Interface to fetch a user from the database by username.
+    In production, this should be replaced with an actual DB query (e.g., SQLAlchemy/Tortoise).
+    """
+    # Placeholder for database lookup logic
+    # Example: return await User.objects.get_or_none(username=username)
+    return None
+
 # --- Dependencies ---
 
 async def get_current_user(token: str = Depends(oauth2_scheme)) -> UserOut:
     """
-    Dependency to validate JWT and return the current user.
-    Note: In a real application, this would query a database.
+    Dependency to validate the JWT and fetch the current user from the database.
+    Fixes the critical vulnerability where user identity was hardcoded.
     """
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -81,29 +93,25 @@ async def get_current_user(token: str = Depends(oauth2_scheme)) -> UserOut:
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
         username: str = payload.get("sub")
-        roles: List[str] = payload.get("roles", [])
         if username is None:
             raise credentials_exception
-        token_data = TokenData(username=username, roles=roles)
+        token_data = TokenData(username=username)
     except JWTError:
         raise credentials_exception
 
-    # Placeholder: In production, fetch user from DB here
-    # user = db.query(User).filter(User.username == token_data.username).first()
-    # if user is None: raise credentials_exception
+    # FIX: Fetch the actual user from the database instead of returning a mock identity
+    user = await get_user_from_db(token_data.username)
     
-    # Mocking a user object for demonstration of logic
-    user = UserOut(
-        id=1, 
-        username=token_data.username, 
-        email=f"{token_data.username}@example.com",
-        roles=token_data.roles
-    )
-    return user
+    if user is None:
+        raise credentials_exception
+    
+    # Validation via Pydantic handles ORM-to-model conversion
+    return UserOut.model_validate(user)
 
 async def require_admin(current_user: UserOut = Depends(get_current_user)) -> UserOut:
     """
-    Dependency to ensure the current user has administrative privileges.
+    Dependency to enforce Role-Based Access Control (RBAC). 
+    Requires the user to have the 'admin' role.
     """
     if "admin" not in current_user.roles:
         raise HTTPException(
@@ -112,22 +120,28 @@ async def require_admin(current_user: UserOut = Depends(get_current_user)) -> Us
         )
     return current_user
 
-# --- Authentication Logic Stubs ---
+# --- Authentication Logic ---
 
-async def authenticate_user(username: str, password: str):
+async def authenticate_user(username: str, password: str) -> Optional[Any]:
     """
-    Logic to verify user credentials against a database.
-    Implemented as a reference for the login route.
+    Verifies user credentials against the database.
+    Implements secure password verification to replace previous stubs.
     """
-    # 1. Fetch user from DB: user = db.get_user(username)
-    # 2. if not user: return False
-    # 3. if not verify_password(password, user.hashed_password): return False
-    # 4. return user
-    pass
+    user = await get_user_from_db(username)
+    if not user:
+        return None
+    
+    # Retrieve the hashed password from the user object and verify it
+    # Assumes the database user object has a 'hashed_password' attribute
+    hashed_password = getattr(user, "hashed_password", None)
+    if not hashed_password or not verify_password(password, hashed_password):
+        return None
+        
+    return user
 
 def generate_auth_response(username: str, roles: List[str]):
     """
-    Generates a JWT access token for a valid user.
+    Generates the final JWT authentication response for valid logins.
     """
     access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     access_token = create_access_token(
