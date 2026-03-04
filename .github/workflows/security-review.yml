@@ -12,6 +12,7 @@ jobs:
       risk_threshold: 7
       semgrep_rules: "p/security-audit,p/owasp-top-ten,p/python"
       upload_to_s3: true
+      s3_bucket: "bm-pr-reviews"
     secrets:
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
