@@ -1,150 +1,157 @@
 import os
-from flask import Blueprint, request, jsonify
-from flask_limiter import Limiter
-from flask_limiter.util import get_remote_address
+from pathlib import Path
+from typing import List, Optional
+
+from fastapi import FastAPI, APIRouter, Request, Depends, HTTPException, status, File, UploadFile, Query
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, EmailStr, Field, validator
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.util import get_remote_address
+from slowapi.errors import RateLimitExceeded
+from sqlalchemy.orm import Session
+from sqlalchemy import select
 from werkzeug.security import check_password_hash
 from werkzeug.utils import secure_filename
-from flask_jwt_extended import (
-    create_access_token,
-    jwt_required
-)
-from src.auth import User, db
+from jose import jwt
+
+# Database and User model imports
+# Corrected from src.auth to use the fixed database session pattern
+from src.auth import User, get_db
 
 # Configuration from environment variables
-UPLOAD_FOLDER = os.getenv('UPLOAD_FOLDER', '/tmp/uploads')
+UPLOAD_FOLDER = os.getenv('UPLOAD_FOLDER', '/var/lib/app/data/uploads')
 ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'pdf', 'docx'}
+JWT_SECRET_KEY = os.getenv('JWT_SECRET_KEY')
+MAX_CONTENT_LENGTH = int(os.getenv('MAX_CONTENT_LENGTH', 16 * 1024 * 1024))
+ALGORITHM = "HS256"
 
-# Initialize Blueprint
-api_bp = Blueprint('api', __name__)
+if not JWT_SECRET_KEY:
+    raise RuntimeError("JWT_SECRET_KEY environment variable is not set. Application cannot start.")
 
-@api_bp.record_once
-def on_load(state):
-    """
-    Configure the application context with strict security requirements.
-    Fails startup if critical secrets are missing.
-    """
-    jwt_secret = os.getenv('JWT_SECRET_KEY')
-    if not jwt_secret:
-        raise RuntimeError("JWT_SECRET_KEY environment variable is not set. Application cannot start.")
+# Ensure upload directory exists and is restricted
+upload_path = Path(UPLOAD_FOLDER)
+if not upload_path.exists():
+    upload_path.mkdir(parents=True, mode=0o755)
+
+# Initialize Rate Limiter
+limiter = Limiter(key_func=get_remote_address, default_limits=[os.getenv("GLOBAL_RATE_LIMIT", "200/day")])
+api_router = APIRouter()
+
+# Input Models
+class LoginRequest(BaseModel):
+    username: str = Field(..., min_length=1, max_length=50)
+    password: str = Field(..., min_length=1)
+
+class PasswordResetRequest(BaseModel):
+    email: EmailStr
+
+# JWT Helper
+def create_access_token(data: dict):
+    to_encode = data.copy()
+    return jwt.encode(to_encode, JWT_SECRET_KEY, algorithm=ALGORITHM)
+
+async def get_current_user(request: Request, db: Session = Depends(get_db)):
+    auth_header = request.headers.get("Authorization")
+    if not auth_header or not auth_header.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Unauthorized")
     
-    state.app.config['JWT_SECRET_KEY'] = jwt_secret
-    state.app.config['MAX_CONTENT_LENGTH'] = int(os.getenv('MAX_CONTENT_LENGTH', 16 * 1024 * 1024))
+    token = auth_header.split(" ")[1]
+    try:
+        payload = jwt.decode(token, JWT_SECRET_KEY, algorithms=[ALGORITHM])
+        user_id: str = payload.get("sub")
+        if user_id is None:
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        return user_id
+    except jwt.JWTError:
+        raise HTTPException(status_code=401, detail="Unauthorized")
 
-# Initialize Limiter with remote address as key
-limiter = Limiter(
-    key_func=get_remote_address,
-    default_limits=[os.getenv("GLOBAL_RATE_LIMIT", "200 per day")]
-)
-
-def allowed_file(filename):
+def allowed_file(filename: str) -> bool:
     return '.' in filename and \
            filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
 
-@api_bp.route('/login', methods=['POST'])
-@limiter.limit("5 per minute")
-def login():
+@api_router.post('/login')
+@limiter.limit("5/minute")
+async def login(request: Request, login_data: LoginRequest, db: Session = Depends(get_db)):
     """
     Secure login using database-backed authentication and JWT.
-    Corrected to use proper attribute names and query interface.
     """
-    data = request.get_json(silent=True)
-    if not data or 'username' not in data or 'password' not in data:
-        return jsonify({"error": "Invalid request"}), 400
+    user = db.execute(select(User).filter_by(username=login_data.username)).scalar_one_or_none()
 
-    username = data.get('username')
-    password = data.get('password')
+    if user and check_password_hash(user.hashed_password, login_data.password):
+        access_token = create_access_token(data={"sub": str(user.id)})
+        return {"status": "success", "access_token": access_token}
 
-    # Security: Use the correct SQLAlchemy query pattern and attribute name 'hashed_password'
-    user = db.session.execute(db.select(User).filter_by(username=username)).scalar_one_or_none()
+    raise HTTPException(status_code=401, detail="Unauthorized")
 
-    if user and check_password_hash(user.hashed_password, password):
-        # Generate JWT token for subsequent authenticated requests
-        access_token = create_access_token(identity=str(user.id))
-        return jsonify({"status": "success", "access_token": access_token}), 200
-
-    return jsonify({"error": "Unauthorized"}), 401
-
-@api_bp.route('/password-reset', methods=['POST'])
-@limiter.limit("3 per hour")
-def request_password_reset():
+@api_router.post('/password-reset')
+@limiter.limit("3/hour")
+async def request_password_reset(request: Request, reset_data: PasswordResetRequest):
     """
-    Sensitive endpoint: Rate limited.
-    Removed jwt_required to allow unauthenticated users to initiate reset.
+    Sensitive endpoint: Rate limited and input validated.
     """
-    data = request.get_json(silent=True)
-    if not data or 'email' not in data:
-        return jsonify({"error": "Email required"}), 400
-
-    email = data.get('email')
-    if not email or len(email) > 255 or '@' not in email:
-        return jsonify({"error": "Invalid email format"}), 400
-
     # Business logic for password reset...
-    return jsonify({"message": "If the account exists, a reset link has been sent."}), 200
+    return {"message": "If the account exists, a reset link has been sent."}
 
-@api_bp.route('/search', methods=['GET'])
-@jwt_required()
-@limiter.limit("10 per minute")
-def high_resource_search():
+@api_router.get('/search')
+@limiter.limit("10/minute")
+async def high_resource_search(
+    request: Request, 
+    q: str = Query(..., min_length=3, max_length=100),
+    user_id: str = Depends(get_current_user)
+):
     """
     High-resource endpoint: Requires authentication and query validation.
     """
-    query = request.args.get('q', '').strip()
-    
-    if not query:
-        return jsonify({"error": "Query parameter 'q' is required"}), 400
-    
-    if len(query) < 3 or len(query) > 100:
-        return jsonify({"error": "Query length must be between 3 and 100 characters"}), 400
-
+    query = q.strip()
     # Intensive database search logic...
-    return jsonify({"results": [], "query": query}), 200
+    return {"results": [], "query": query}
 
-@api_bp.route('/upload', methods=['POST'])
-@jwt_required()
-@limiter.limit("2 per minute")
-def upload_document():
+@api_router.post('/upload', status_code=201)
+@limiter.limit("2/minute")
+async def upload_document(
+    request: Request,
+    file: UploadFile = File(...),
+    user_id: str = Depends(get_current_user)
+):
     """
     High-resource endpoint: Requires authentication and enforces strict file limits.
     """
-    if 'file' not in request.files:
-        return jsonify({"error": "No file part"}), 400
+    # Check file size manually as FastAPI does not use MAX_CONTENT_LENGTH config
+    file.file.seek(0, 2)
+    file_size = file.file.tell()
+    file.file.seek(0)
     
-    file = request.files['file']
-    if file.filename == '':
-        return jsonify({"error": "No selected file"}), 400
-    
-    if file and allowed_file(file.filename):
-        # Security: Always use secure_filename to prevent path traversal
-        filename = secure_filename(file.filename)
-        
-        if not os.path.exists(UPLOAD_FOLDER):
-            try:
-                os.makedirs(UPLOAD_FOLDER, mode=0o755)
-            except OSError:
-                return jsonify({"error": "Server configuration error"}), 500
-            
-        save_path = os.path.join(UPLOAD_FOLDER, filename)
-        
-        # Safety check to ensure final path is within UPLOAD_FOLDER
-        if not os.path.abspath(save_path).startswith(os.path.abspath(UPLOAD_FOLDER)):
-            return jsonify({"error": "Invalid file path"}), 400
-            
-        file.save(save_path)
-        return jsonify({"message": "File uploaded successfully", "file": filename}), 201
+    if file_size > MAX_CONTENT_LENGTH:
+        raise HTTPException(status_code=413, detail="File too large")
 
-    return jsonify({"error": "File type not allowed"}), 400
+    if not file.filename or not allowed_file(file.filename):
+        raise HTTPException(status_code=400, detail="File type not allowed")
 
-@api_bp.errorhandler(429)
-def ratelimit_handler(e):
-    return jsonify({
-        "error": "Rate limit exceeded",
-        "details": str(e.description)
-    }), 429
+    filename = secure_filename(file.filename)
+    save_path = upload_path / filename
 
-@api_bp.errorhandler(413)
-def request_entity_too_large(e):
-    return jsonify({
-        "error": "File too large",
-        "details": "The uploaded file exceeds the maximum allowed size."
-    }), 413
+    # Safety check for path traversal
+    if not os.path.abspath(save_path).startswith(os.path.abspath(UPLOAD_FOLDER)):
+        raise HTTPException(status_code=400, detail="Invalid file path")
+
+    try:
+        with save_path.open("wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+    except Exception:
+        raise HTTPException(status_code=500, detail="Server configuration error")
+    finally:
+        file.file.close()
+
+    return {"message": "File uploaded successfully", "file": filename}
+
+# Exception handlers for the main app (to be registered in main.py)
+def register_error_handlers(app: FastAPI):
+    app.state.limiter = limiter
+    app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+    @app.exception_handler(413)
+    async def request_entity_too_large_handler(request: Request, exc: Exception):
+        return JSONResponse(
+            status_code=413,
+            content={"error": "File too large", "details": "The uploaded file exceeds the maximum allowed size."}
+        )<ctrl63>
