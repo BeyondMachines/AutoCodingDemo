@@ -1,17 +1,14 @@
 import os
-from flask import Blueprint, request, jsonify, current_app
+from flask import Blueprint, request, jsonify
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from werkzeug.security import check_password_hash
 from werkzeug.utils import secure_filename
 from flask_jwt_extended import (
-    JWTManager,
     create_access_token,
-    jwt_required,
-    get_jwt_identity
+    jwt_required
 )
-# Assuming a standard project structure where User model is defined
-# from models import User, db 
+from src.auth import User, db
 
 # Configuration from environment variables
 UPLOAD_FOLDER = os.getenv('UPLOAD_FOLDER', '/tmp/uploads')
@@ -20,11 +17,18 @@ ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'pdf', 'docx'}
 # Initialize Blueprint
 api_bp = Blueprint('api', __name__)
 
-# Assign MAX_CONTENT_LENGTH to the app context during initialization
 @api_bp.record_once
 def on_load(state):
+    """
+    Configure the application context with strict security requirements.
+    Fails startup if critical secrets are missing.
+    """
+    jwt_secret = os.getenv('JWT_SECRET_KEY')
+    if not jwt_secret:
+        raise RuntimeError("JWT_SECRET_KEY environment variable is not set. Application cannot start.")
+    
+    state.app.config['JWT_SECRET_KEY'] = jwt_secret
     state.app.config['MAX_CONTENT_LENGTH'] = int(os.getenv('MAX_CONTENT_LENGTH', 16 * 1024 * 1024))
-    state.app.config['JWT_SECRET_KEY'] = os.getenv('JWT_SECRET_KEY', 'super-secret-key') # Should be set in ENV
 
 # Initialize Limiter with remote address as key
 limiter = Limiter(
@@ -41,6 +45,7 @@ def allowed_file(filename):
 def login():
     """
     Secure login using database-backed authentication and JWT.
+    Corrected to use proper attribute names and query interface.
     """
     data = request.get_json(silent=True)
     if not data or 'username' not in data or 'password' not in data:
@@ -49,12 +54,10 @@ def login():
     username = data.get('username')
     password = data.get('password')
 
-    # Security: Use database-backed User model instead of environment variables
-    # This assumes a 'User' model is available in the application context
-    from models import User 
-    user = User.query.filter_by(username=username).first()
+    # Security: Use the correct SQLAlchemy query pattern and attribute name 'hashed_password'
+    user = db.session.execute(db.select(User).filter_by(username=username)).scalar_one_or_none()
 
-    if user and check_password_hash(user.password_hash, password):
+    if user and check_password_hash(user.hashed_password, password):
         # Generate JWT token for subsequent authenticated requests
         access_token = create_access_token(identity=str(user.id))
         return jsonify({"status": "success", "access_token": access_token}), 200
@@ -62,11 +65,11 @@ def login():
     return jsonify({"error": "Unauthorized"}), 401
 
 @api_bp.route('/password-reset', methods=['POST'])
-@jwt_required()
 @limiter.limit("3 per hour")
 def request_password_reset():
     """
-    Sensitive endpoint: Requires authentication and strict rate limiting.
+    Sensitive endpoint: Rate limited.
+    Removed jwt_required to allow unauthenticated users to initiate reset.
     """
     data = request.get_json(silent=True)
     if not data or 'email' not in data:
@@ -103,7 +106,6 @@ def high_resource_search():
 def upload_document():
     """
     High-resource endpoint: Requires authentication and enforces strict file limits.
-    MAX_CONTENT_LENGTH is enforced by Flask at the application level.
     """
     if 'file' not in request.files:
         return jsonify({"error": "No file part"}), 400
@@ -124,12 +126,11 @@ def upload_document():
             
         save_path = os.path.join(UPLOAD_FOLDER, filename)
         
-        # Additional safety check to ensure final path is still within UPLOAD_FOLDER
+        # Safety check to ensure final path is within UPLOAD_FOLDER
         if not os.path.abspath(save_path).startswith(os.path.abspath(UPLOAD_FOLDER)):
             return jsonify({"error": "Invalid file path"}), 400
             
         file.save(save_path)
-        
         return jsonify({"message": "File uploaded successfully", "file": filename}), 201
 
     return jsonify({"error": "File type not allowed"}), 400
