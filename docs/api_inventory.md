@@ -19,9 +19,9 @@ This document provides a comprehensive inventory of all REST and GraphQL endpoin
 | Method | Path | Auth Level | Sensitivity | Rate Limit Tier | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | GET | `/health` | Public | Low | T1 | Service health and heartbeat |
-| POST | `/auth/login` | Public | High | T0 | User authentication; issues JWT |
+| POST | `/auth/login` | Public | High | T0 | User authentication; OAuth2 token endpoint; issues JWT |
 | POST | `/auth/register` | Public | High | T0 | New user account creation |
-| POST | `/auth/mfa/verify` | Public | Critical | T0 | Multi-factor authentication challenge |
+| POST | `/auth/mfa/verify` | Pre-MFA Auth | Critical | T0 | Multi-factor authentication challenge (requires valid 1st-factor session) |
 | GET | `/user/profile` | Authenticated | Medium | T2 | Retrieve current user profile |
 | PATCH | `/user/profile` | Authenticated | Medium | T3 | Update profile details (validated) |
 | GET | `/orders` | Authenticated | Medium | T2 | List user order history |
@@ -51,14 +51,15 @@ This document provides a comprehensive inventory of all REST and GraphQL endpoin
 *   File uploads (if any) must be restricted by MIME type and scanned for malware.
 
 ### Authentication & Authorization
-*   **JWT Management:** Use RS256 signing algorithm. Secrets must be loaded from `APP_JWT_SECRET` environment variable.
-*   **Debug Mode:** `DEBUG` flag in configuration must be set to `False` in production to prevent stack trace leakage.
-*   **Password Hashing:** Use `scrypt` or `bcrypt` with a minimum work factor of 12. Never store plaintext passwords.
+*   **JWT Management:** Use RS256 (Asymmetric) signing algorithm. The application must load the RSA private key from the `JWT_PRIVATE_KEY` environment variable and the public key from `JWT_PUBLIC_KEY`.
+*   **Debug Mode:** The `FLASK_DEBUG` environment variable must be set to `0` and `app.run(debug=False)` must be enforced in production to prevent stack trace leakage.
+*   **Password Hashing:** Use Werkzeug's default secure hashing (scrypt) with strong salt generation. Never store plaintext passwords.
+*   **OAuth2 Compatibility:** The `/auth/login` endpoint is the authoritative token URL for all client integrations.
 
 ### Data Protection
-*   **TLS:** Minimum TLS 1.2 required for all endpoints.
-*   **PII:** Personally Identifiable Information must be masked in logs.
-*   **Headers:** Implement `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, and `Strict-Transport-Security`.
+*   **TLS:** Minimum TLS 1.2 required for all endpoints. TLS 1.3 is preferred.
+*   **PII:** Personally Identifiable Information must be masked in logs and encrypted at rest.
+*   **Headers:** Implement `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `Strict-Transport-Security`, and `X-Frame-Options: DENY`.
 
 ## 7. Change Management
 New endpoints must be added to this inventory and reviewed by the Security Team before being promoted to the `main` branch. Rate limit thresholds are subject to adjustment based on real-time Prometheus metrics and anomaly detection alerts.
