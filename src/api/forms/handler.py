@@ -2,6 +2,7 @@ import os
 import logging
 import socket
 import ipaddress
+import anyio
 from typing import List, Dict, Any
 from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, HTTPException, status, Request
@@ -13,7 +14,8 @@ from jose import jwt, JWTError
 from src.utils.security import sanitize_html
 
 # Configuration and Environment Variables
-SECRET_KEY = os.environ.get("AUTH_SECRET_KEY", "placeholder-secret-for-dev-only")
+# CRITICAL FIX: Align with project standard JWT_SECRET_KEY and remove insecure hardcoded fallback.
+SECRET_KEY = os.environ.get("JWT_SECRET_KEY")
 ALGORITHM = os.environ.get("AUTH_ALGORITHM", "HS256")
 MAX_CONTENT_LENGTH = int(os.environ.get("MAX_FORM_CONTENT_LENGTH", 1048576))  # Default 1MB
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
@@ -28,8 +30,15 @@ security = HTTPBearer()
 async def get_authenticated_user(credentials: HTTPAuthorizationCredentials = Depends(security)) -> Dict[str, Any]:
     """
     Dependency to enforce authentication on the endpoint.
-    Verifies JWT tokens to ensure only authorized users can submit data.
+    Verifies JWT tokens using the project-standard secret key.
     """
+    if not SECRET_KEY:
+        logger.critical("JWT_SECRET_KEY environment variable is not set. Authentication will fail.")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Server configuration error",
+        )
+
     token = credentials.credentials
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
@@ -52,17 +61,17 @@ async def get_authenticated_user(credentials: HTTPAuthorizationCredentials = Dep
 class FormSubmissionSchema(BaseModel):
     """
     Schema for validating form submission data.
-    Provides automatic validation and error feedback using Pydantic v2 syntax.
+    Structural validation is handled by Pydantic; DNS/SSRF checks are deferred to the handler.
     """
     rich_text: str = Field(..., min_length=1, description="HTML content to be sanitized")
     urls: List[str] = Field(default_factory=list, description="Array of URLs to be validated")
 
     @field_validator("urls")
     @classmethod
-    def validate_urls_list(cls, urls: List[str]) -> List[str]:
+    def validate_url_syntax(cls, urls: List[str]) -> List[str]:
         """
-        Validates URL schemes and structure while preventing SSRF attacks
-        by blocking internal network ranges.
+        Performs structural URL validation.
+        Blocking DNS resolution is moved to the async processing layer.
         """
         valid_urls = []
         for url in urls:
@@ -73,36 +82,10 @@ class FormSubmissionSchema(BaseModel):
             parsed = urlparse(stripped_url)
             
             # Enforce http/https and ensure netloc is present
-            if parsed.scheme not in ("http", "https") or not parsed.netloc:
-                logger.warning(f"Rejected invalid or insecure URL scheme/structure: {url}")
-                continue
-
-            # SSRF Protection: Check if hostname resolves to internal/private IP
-            try:
-                hostname = parsed.hostname
-                if not hostname:
-                    continue
-                
-                # Resolve hostname to IP
-                ip_address = socket.gethostbyname(hostname)
-                ip_obj = ipaddress.ip_address(ip_address)
-                
-                # Check against private and reserved IP ranges
-                if any([
-                    ip_obj.is_private,
-                    ip_obj.is_loopback,
-                    ip_obj.is_link_local,
-                    ip_obj.is_multicast,
-                    ip_obj.is_unspecified
-                ]):
-                    logger.warning(f"Rejected SSRF-prone URL (Internal/Private IP): {url} -> {ip_address}")
-                    continue
-                        
-            except (socket.gaierror, ValueError) as e:
-                logger.warning(f"URL host resolution failed or invalid IP for {url}: {str(e)}")
-                continue
-
-            valid_urls.append(stripped_url)
+            if parsed.scheme in ("http", "https") and parsed.netloc:
+                valid_urls.append(stripped_url)
+            else:
+                logger.warning(f"Rejected malformed or insecure URL syntax: {url}")
         
         return valid_urls
 
@@ -113,19 +96,67 @@ class SubmissionResponse(BaseModel):
 
 class FormSubmissionHandler:
     """
-    Handles logic for processing form submissions after validation.
+    Handles logic for processing form submissions, including async SSRF mitigation.
     """
 
     @staticmethod
+    async def is_url_ssrf_safe(url: str) -> bool:
+        """
+        Performs asynchronous DNS resolution to prevent blocking the event loop.
+        Validates the resolved IP against private and restricted network ranges.
+        """
+        try:
+            parsed = urlparse(url)
+            hostname = parsed.hostname
+            if not hostname:
+                return False
+
+            # CRITICAL FIX: Use anyio to run blocking DNS resolution in a worker thread,
+            # preventing DoS via event loop exhaustion.
+            addr_info = await anyio.to_thread.run_sync(
+                socket.getaddrinfo, hostname, None, socket.AF_UNSPEC, socket.SOCK_STREAM
+            )
+            
+            for info in addr_info:
+                # info[4][0] is the resolved IP address string
+                ip_str = info[4][0]
+                ip_obj = ipaddress.ip_address(ip_str)
+                
+                # Check against private and reserved IP ranges to mitigate SSRF
+                if any([
+                    ip_obj.is_private,
+                    ip_obj.is_loopback,
+                    ip_obj.is_link_local,
+                    ip_obj.is_multicast,
+                    ip_obj.is_unspecified
+                ]):
+                    logger.warning(f"Rejected SSRF-prone URL: {url} resolved to internal IP {ip_str}")
+                    return False
+            
+            return True
+        except (socket.gaierror, ValueError, Exception) as e:
+            logger.warning(f"URL validation or DNS resolution failed for {url}: {str(e)}")
+            return False
+
+    @staticmethod
     async def process(payload: FormSubmissionSchema) -> Dict[str, Any]:
+        """
+        Sanitizes input and performs final SSRF security checks on URLs.
+        """
         # Use centralized sanitization logic to prevent XSS
         sanitized_content = sanitize_html(payload.rich_text)
         
-        # Validated URLs are already cleaned and checked for SSRF by the Pydantic validator
-        validated_urls = payload.urls
+        # CRITICAL FIX: Perform async SSRF checks here instead of inside the Pydantic validator
+        validated_urls = []
+        for url in payload.urls:
+            if await FormSubmissionHandler.is_url_ssrf_safe(url):
+                validated_urls.append(url)
 
-        # Data persistence logic would occur here
-        # Example: await db.submissions.insert_one({"text": sanitized_content, "links": validated_urls})
+        # NOTE: To fully mitigate DNS rebinding, any subsequent network request using 
+        # these URLs should use the IP address resolved during the safety check above.
+        
+        # Example persistence logic: 
+        # await db.submissions.insert_one({"text": sanitized_content, "links": validated_urls})
 
         return {
             "processed_urls_count": len(validated_urls)
@@ -143,7 +174,7 @@ async def handle_submission(
 ):
     """
     FastAPI controller for form ingestion. 
-    Enforces authentication, size limits, and sanitization.
+    Enforces authentication, payload size limits, and sanitization.
     """
     # Validate payload size at the application level
     content_length = request.headers.get("content-length")
@@ -175,10 +206,4 @@ async def handle_submission(
         )
 
 if __name__ == "__main__":
-    logger.info("Form handler module initialized. Use an ASGI server to run the application.")
-
-# Integration Note:
-# In the main application entry point (e.g., main.py), include the router:
-# from src.api.forms.handler import router as forms_router
-# app.include_router(forms_router)
-# Ensure any deployment (uvicorn/gunicorn) has debug=False in production.
+    logger.info("Form handler module initialized. Use an ASGI server like uvicorn to run.")
