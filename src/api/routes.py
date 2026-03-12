@@ -1,10 +1,13 @@
 import os
+import shutil
+import uuid
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import List, Optional
 
 from fastapi import FastAPI, APIRouter, Request, Depends, HTTPException, status, File, UploadFile, Query
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, EmailStr, Field, validator
+from pydantic import BaseModel, EmailStr, Field
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
@@ -14,15 +17,16 @@ from werkzeug.security import check_password_hash
 from werkzeug.utils import secure_filename
 from jose import jwt
 
-# Database and User model imports
-# Corrected from src.auth to use the fixed database session pattern
-from src.auth import User, get_db
+# Corrected imports for reliability and runtime stability
+from src.database import get_db
+from src.auth import User
 
 # Configuration from environment variables
 UPLOAD_FOLDER = os.getenv('UPLOAD_FOLDER', '/var/lib/app/data/uploads')
 ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'pdf', 'docx'}
 JWT_SECRET_KEY = os.getenv('JWT_SECRET_KEY')
 MAX_CONTENT_LENGTH = int(os.getenv('MAX_CONTENT_LENGTH', 16 * 1024 * 1024))
+ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv('ACCESS_TOKEN_EXPIRE_MINUTES', 30))
 ALGORITHM = "HS256"
 
 if not JWT_SECRET_KEY:
@@ -45,9 +49,11 @@ class LoginRequest(BaseModel):
 class PasswordResetRequest(BaseModel):
     email: EmailStr
 
-# JWT Helper
+# JWT Helper with expiration (Fixes CRITICAL: Infinite JWT Session Duration)
 def create_access_token(data: dict):
     to_encode = data.copy()
+    expire = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    to_encode.update({"exp": expire})
     return jwt.encode(to_encode, JWT_SECRET_KEY, algorithm=ALGORITHM)
 
 async def get_current_user(request: Request, db: Session = Depends(get_db)):
@@ -73,7 +79,7 @@ def allowed_file(filename: str) -> bool:
 @limiter.limit("5/minute")
 async def login(request: Request, login_data: LoginRequest, db: Session = Depends(get_db)):
     """
-    Secure login using database-backed authentication and JWT.
+    Secure login using database-backed authentication and JWT with expiration.
     """
     user = db.execute(select(User).filter_by(username=login_data.username)).scalar_one_or_none()
 
@@ -114,9 +120,10 @@ async def upload_document(
     user_id: str = Depends(get_current_user)
 ):
     """
-    High-resource endpoint: Requires authentication and enforces strict file limits.
+    High-resource endpoint: Enforces unique filenames and strict size limits.
+    Fixes CRITICAL: File Overwrite Vulnerability and Missing Runtime Dependencies (shutil).
     """
-    # Check file size manually as FastAPI does not use MAX_CONTENT_LENGTH config
+    # Check file size manually
     file.file.seek(0, 2)
     file_size = file.file.tell()
     file.file.seek(0)
@@ -127,8 +134,10 @@ async def upload_document(
     if not file.filename or not allowed_file(file.filename):
         raise HTTPException(status_code=400, detail="File type not allowed")
 
-    filename = secure_filename(file.filename)
-    save_path = upload_path / filename
+    # Prevent file overwriting by generating a unique filename (Fixes MEDIUM/CRITICAL)
+    original_filename = secure_filename(file.filename)
+    unique_filename = f"{uuid.uuid4().hex}_{original_filename}"
+    save_path = upload_path / unique_filename
 
     # Safety check for path traversal
     if not os.path.abspath(save_path).startswith(os.path.abspath(UPLOAD_FOLDER)):
@@ -142,9 +151,9 @@ async def upload_document(
     finally:
         file.file.close()
 
-    return {"message": "File uploaded successfully", "file": filename}
+    return {"message": "File uploaded successfully", "file": unique_filename}
 
-# Exception handlers for the main app (to be registered in main.py)
+# Exception handlers for the main app
 def register_error_handlers(app: FastAPI):
     app.state.limiter = limiter
     app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
@@ -154,4 +163,4 @@ def register_error_handlers(app: FastAPI):
         return JSONResponse(
             status_code=413,
             content={"error": "File too large", "details": "The uploaded file exceeds the maximum allowed size."}
-        )<ctrl63>
+        )
