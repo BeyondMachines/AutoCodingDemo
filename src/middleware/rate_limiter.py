@@ -1,20 +1,33 @@
 import os
 import time
 import ipaddress
-import redis
-from flask import request, abort
+import hashlib
+import redis.asyncio as redis
+from fastapi import Request, Response
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import JSONResponse
 
-class RateLimiter:
+class RateLimiter(BaseHTTPMiddleware):
     """
-    Centralized Rate Limiting Middleware using Redis Sliding Window.
+    Centralized Rate Limiting Middleware for FastAPI using Redis Sliding Window.
     Provides protection against brute force and DoS by tracking client identifiers.
     """
 
-    def __init__(self, app=None):
-        self.redis_client = None
+    def __init__(self, app):
+        super().__init__(app)
+        self.redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
         self.window_size = int(os.getenv("RATE_LIMIT_WINDOW_SECONDS", "60"))
         self.max_requests = int(os.getenv("RATE_LIMIT_MAX_REQUESTS", "100"))
-        self.redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+        
+        # Configure trusted proxies from environment to prevent IP spoofing
+        trusted_proxies_raw = os.getenv("TRUSTED_PROXIES", "127.0.0.1")
+        self.trusted_proxies = {ip.strip() for ip in trusted_proxies_raw.split(",")}
+        
+        self.redis_client = redis.from_url(
+            self.redis_url, 
+            decode_responses=True,
+            socket_timeout=2
+        )
         
         # LUA script for atomic sliding window rate limiting
         self._lua_script = """
@@ -37,68 +50,67 @@ class RateLimiter:
         """
         self._script_hash = None
 
-        if app is not None:
-            self.init_app(app)
-
-    def init_app(self, app):
-        """Initializes the middleware with the Flask application instance."""
-        try:
-            self.redis_client = redis.from_url(
-                self.redis_url, 
-                decode_responses=True,
-                socket_timeout=2,
-                retry_on_timeout=True
-            )
-            self._script_hash = self.redis_client.script_load(self._lua_script)
-        except redis.ConnectionError as e:
-            app.logger.error(f"Failed to connect to Redis for rate limiting: {e}")
-            # In production, decide if you want to fail open or closed. 
-            # Defaulting to fail open to maintain availability.
-            
-        @app.before_request
-        def limit_access():
-            if not self.redis_client:
-                return
-
-            identifier = self._get_client_identifier()
-            if self._is_rate_limited(identifier):
-                abort(429, description="Too many requests. Please try again later.")
-
-    def _get_client_identifier(self) -> str:
+    async def dispatch(self, request: Request, call_next) -> Response:
         """
-        Extracts the client identifier. 
-        Priority: API Key > X-Forwarded-For > Remote Address.
+        FastAPI middleware dispatch method to handle rate limiting.
+        """
+        if not self._script_hash:
+            try:
+                self._script_hash = await self.redis_client.script_load(self._lua_script)
+            except Exception:
+                # Fail open to maintain availability if Redis is unreachable
+                return await call_next(request)
+
+        identifier = self._get_client_identifier(request)
+        
+        if await self._is_rate_limited(identifier):
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "Too many requests. Please try again later."}
+            )
+        
+        return await call_next(request)
+
+    def _get_client_identifier(self, request: Request) -> str:
+        """
+        Extracts the client identifier deterministically. 
+        Priority: API Key > X-Forwarded-For (if from trusted proxy) > Remote Address.
         """
         api_key = request.headers.get("X-API-KEY")
         if api_key:
-            # Simple validation to ensure key isn't maliciously long
-            return f"ratelimit:key:{hash(api_key[:128])}"
+            # Use deterministic SHA-256 hash instead of non-deterministic hash()
+            # Slice input to prevent long-string attacks
+            key_hash = hashlib.sha256(api_key[:128].encode('utf-8')).hexdigest()
+            return f"ratelimit:key:{key_hash}"
 
-        # Handle proxy headers securely
-        if request.headers.getlist("X-Forwarded-For"):
-            ip_str = request.headers.getlist("X-Forwarded-For")[0].split(',')[0].strip()
-        else:
-            ip_str = request.remote_addr or "127.0.0.1"
-
+        # Handle proxy headers securely: only trust X-Forwarded-For if request comes from a trusted proxy
+        client_ip = request.client.host if request.client else "127.0.0.1"
+        xfwd = request.headers.get("X-Forwarded-For")
+        
+        if xfwd and client_ip in self.trusted_proxies:
+            # X-Forwarded-For: <client>, <proxy1>, <proxy2>
+            # We traverse backwards to find the first IP not in our trusted proxy list
+            proxies = [ip.strip() for ip in xfwd.split(",")]
+            for ip in reversed(proxies):
+                if ip not in self.trusted_proxies:
+                    client_ip = ip
+                    break
+        
         try:
-            # Validate IP format to prevent header injection
-            valid_ip = ipaddress.ip_address(ip_str)
+            # Validate IP format to prevent header injection or malformed data
+            valid_ip = ipaddress.ip_address(client_ip)
             return f"ratelimit:ip:{valid_ip}"
         except ValueError:
-            # Fallback for invalid IP formats
             return "ratelimit:ip:unknown"
 
-    def _is_rate_limited(self, identifier: str) -> bool:
+    async def _is_rate_limited(self, identifier: str) -> bool:
         """
         Checks if the identifier has exceeded the rate limit using an atomic LUA script.
         """
-        if not self._script_hash:
-            return False
-
         try:
             now = time.time()
             # result 1 means limited, 0 means allowed
-            result = self.redis_client.evalsha(
+            result = await self.redis_client.evalsha(
                 self._script_hash, 
                 1, 
                 identifier, 
@@ -107,14 +119,15 @@ class RateLimiter:
                 self.max_requests
             )
             return result == 1
-        except redis.Exceptions.NoScriptError:
+        except redis.exceptions.NoScriptError:
             # Reload script if it was flushed from Redis cache
-            self._script_hash = self.redis_client.script_load(self._lua_script)
-            return self._is_rate_limited(identifier)
+            self._script_hash = await self.redis_client.script_load(self._lua_script)
+            return await self._is_rate_limited(identifier)
         except Exception:
             # Fallback to allow request if Redis fails (fail-open)
             return False
 
 def setup_rate_limiter(app):
-    """Factory function to attach rate limiter to app."""
-    return RateLimiter(app)
+    """Factory function to attach rate limiter middleware to FastAPI app."""
+    app.add_middleware(RateLimiter)
+    return app
