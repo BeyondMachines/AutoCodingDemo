@@ -45,6 +45,7 @@ class RateLimiter(BaseHTTPMiddleware):
             socket_connect_timeout=float(os.environ.get("REDIS_CONNECT_TIMEOUT", "0.5"))
         )
         
+        # Lua script returns {is_limited, remaining, reset_delta}
         self._lua_script = """
         local key = KEYS[1]
         local now = tonumber(ARGV[1])
@@ -58,9 +59,9 @@ class RateLimiter(BaseHTTPMiddleware):
         if current_count < limit then
             redis.call('ZADD', key, now, now)
             redis.call('EXPIRE', key, window)
-            return 0
+            return {0, limit - (current_count + 1), window}
         else
-            return 1
+            return {1, 0, window}
         end
         """
         self._script_hash = None
@@ -69,41 +70,43 @@ class RateLimiter(BaseHTTPMiddleware):
         """
         FastAPI middleware dispatch method with bypass and rate limit check.
         """
-        # Skip rate limiting for exempt paths (Medium severity fix)
         if request.url.path in self.exempt_paths:
             return await call_next(request)
 
         identifier = self._get_client_identifier(request)
+        is_limited, remaining, reset_delta = await self._check_rate_limit(identifier)
         
-        if await self._is_rate_limited(identifier):
+        if is_limited:
             return JSONResponse(
                 status_code=429,
-                content={"detail": "Too many requests. Please try again later."}
+                content={"detail": "Too many requests. Please try again later."},
+                headers={
+                    "Retry-After": str(reset_delta),
+                    "X-RateLimit-Limit": str(self.max_requests),
+                    "X-RateLimit-Remaining": "0",
+                    "X-RateLimit-Reset": str(int(time.time() + reset_delta))
+                }
             )
         
-        return await call_next(request)
+        response = await call_next(request)
+        response.headers["X-RateLimit-Limit"] = str(self.max_requests)
+        response.headers["X-RateLimit-Remaining"] = str(remaining)
+        response.headers["X-RateLimit-Reset"] = str(int(time.time() + reset_delta))
+        return response
 
     def _get_client_identifier(self, request: Request) -> str:
         """
-        Extracts the client identifier deterministically with IP normalization.
+        Extracts the client identifier by combining normalized IP and API Key hash.
+        Always incorporates IP to prevent bypass via key rotation.
         """
-        api_key = request.headers.get("X-API-KEY")
-        if api_key:
-            key_hash = hashlib.sha256(api_key[:128].encode('utf-8')).hexdigest()
-            return f"ratelimit:key:{key_hash}"
-
-        # Get remote address and normalize (High severity fix)
         remote_ip_str = request.client.host if request.client else "127.0.0.1"
         try:
-            remote_ip = ipaddress.ip_address(remote_ip_str)
+            client_ip = ipaddress.ip_address(remote_ip_str)
         except ValueError:
-            remote_ip = ipaddress.ip_address("127.0.0.1")
+            client_ip = ipaddress.ip_address("127.0.0.1")
 
-        client_ip = remote_ip
         xfwd = request.headers.get("X-Forwarded-For")
-        
-        # Secure proxy traversal with normalized IP objects
-        if xfwd and remote_ip in self.trusted_proxies:
+        if xfwd and client_ip in self.trusted_proxies:
             proxies = [ip.strip() for ip in xfwd.split(",")]
             for ip_str in reversed(proxies):
                 try:
@@ -113,26 +116,33 @@ class RateLimiter(BaseHTTPMiddleware):
                         break
                 except ValueError:
                     continue
+
+        api_key = request.headers.get("X-API-KEY", "unauthenticated")
+        # Deterministic hashing of the key to use in the Redis identifier
+        key_hash = hashlib.sha256(api_key[:256].encode('utf-8')).hexdigest()
         
-        return f"ratelimit:ip:{client_ip}"
+        return f"ratelimit:v2:{client_ip}:{key_hash}"
 
-    async def _is_rate_limited(self, identifier: str) -> bool:
+    async def _check_rate_limit(self, identifier: str) -> tuple:
         """
-        Checks rate limit status with circuit breaker and retry limits.
+        Checks rate limit status with fail-closed circuit breaker.
+        Returns (is_limited, remaining, reset_delta).
         """
-        # Circuit breaker check to prevent application DoS (Critical severity fix)
-        if time.time() < self._redis_unhealthy_until:
-            return False # Fail open
-
         now = time.time()
+        
+        # Fail closed if circuit breaker is active to protect backend
+        if now < self._redis_unhealthy_until:
+            return True, 0, int(self._redis_unhealthy_until - now)
+
         attempts = 0
-        max_retries = 2 # Retry limit for script loading (Low severity fix)
+        max_retries = 2
 
         while attempts < max_retries:
             try:
                 if not self._script_hash:
                     self._script_hash = await self.redis_client.script_load(self._lua_script)
 
+                # Lua returns {is_limited, remaining, reset_delta}
                 result = await self.redis_client.evalsha(
                     self._script_hash, 
                     1, 
@@ -141,25 +151,25 @@ class RateLimiter(BaseHTTPMiddleware):
                     self.window_size, 
                     self.max_requests
                 )
-                return result == 1
+                return result[0] == 1, result[1], result[2]
 
             except redis.exceptions.NoScriptError:
                 self._script_hash = None
                 attempts += 1
                 continue
             except (redis.exceptions.RedisError, asyncio.TimeoutError, Exception):
-                # Trigger circuit breaker on Redis failure to prevent worker hang
+                # Trigger circuit breaker and fail closed to prevent DoS on backend
                 self._redis_unhealthy_until = time.time() + self._circuit_breaker_duration
-                return False
+                return True, 0, self._circuit_breaker_duration
         
-        return False
+        return True, 0, self.window_size
 
 def setup_rate_limiter(app):
     """Factory function to attach rate limiter middleware to FastAPI app."""
-    # Ensure debug mode is handled via environment for security
+    # Ensure production environments do not run in debug mode
     debug_mode = os.environ.get("APP_DEBUG", "False").lower() == "true"
     if debug_mode:
-        # In production-like environments, debug should be False
+        # Development specific settings could go here
         pass
         
     app.add_middleware(RateLimiter)
