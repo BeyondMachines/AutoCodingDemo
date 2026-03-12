@@ -2,26 +2,20 @@ import os
 import logging
 from typing import Optional, List, Dict, Any, Union
 import bleach
-from passlib.context import CryptContext
+from werkzeug.security import generate_password_hash, check_password_hash
 
 # Configuration and Environment Variables
 DEBUG = os.getenv("APP_DEBUG", "False").lower() == "true"
 MAX_CONTENT_LENGTH = int(os.getenv("MAX_SANITIZATION_LENGTH", "1048576"))  # Default 1MB
-BCRYPT_ROUNDS = int(os.getenv("BCRYPT_ROUNDS", "12"))
-
-# Password hashing setup
-pwd_context = CryptContext(
-    schemes=["bcrypt"],
-    deprecated="auto",
-    bcrypt__rounds=BCRYPT_ROUNDS
-)
 
 # Default Sanitization Whitelists
 # Configurable via environment variables if needed (comma-separated strings)
-DEFAULT_ALLOWED_TAGS = os.getenv(
-    "ALLOWED_HTML_TAGS",
-    "a,abbr,acronym,b,blockquote,code,em,i,li,ol,strong,ul,p,br,h1,h2,h3,h4,h5,h6,pre,img,hr"
-).split(",")
+DEFAULT_ALLOWED_TAGS = [
+    tag.strip() for tag in os.getenv(
+        "ALLOWED_HTML_TAGS",
+        "a,abbr,acronym,b,blockquote,code,em,i,li,ol,strong,ul,p,br,h1,h2,h3,h4,h5,h6,pre,img,hr"
+    ).split(",")
+]
 
 DEFAULT_ALLOWED_ATTRIBUTES = {
     "a": ["href", "title", "rel"],
@@ -29,10 +23,13 @@ DEFAULT_ALLOWED_ATTRIBUTES = {
     "*": ["class"]
 }
 
-DEFAULT_ALLOWED_PROTOCOLS = ["http", "https", "mailto", "data"]
+# Use a dictionary to restrict 'data' protocol to 'img' tags only, preventing XSS in 'a' tags
+DEFAULT_ALLOWED_PROTOCOLS = {
+    "a": ["http", "https", "mailto"],
+    "img": ["http", "https", "data"]
+}
 
-# Initialize Logger
-logging.basicConfig(level=logging.DEBUG if DEBUG else logging.INFO)
+# Initialize Logger - Module level basicConfig removed to avoid global config interference
 logger = logging.getLogger(__name__)
 
 def sanitize_html(content: Union[str, Any], tags: Optional[List[str]] = None, attributes: Optional[Dict[str, List[str]]] = None) -> str:
@@ -73,26 +70,27 @@ def sanitize_html(content: Union[str, Any], tags: Optional[List[str]] = None, at
 
 def hash_password(password: str) -> str:
     """
-    Hashes a password using the bcrypt algorithm via passlib.
+    Hashes a password using werkzeug's default secure algorithm.
+    Minimum length requirement synchronized with UserCreate model (12 characters).
     """
     if not password or not isinstance(password, str):
         raise ValueError("Password must be a non-empty string.")
     
-    # Validation for minimum security standards
-    if len(password) < 8:
-        raise ValueError("Password does not meet minimum complexity requirements.")
+    if len(password) < 12:
+        raise ValueError("Password does not meet minimum complexity requirements (12 characters).")
 
-    return pwd_context.hash(password)
+    # Using werkzeug's default hashing without 'method=' parameter as per requirement
+    return generate_password_hash(password)
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     """
-    Verifies a plain text password against a stored hash.
+    Verifies a plain text password against a stored hash using werkzeug.
     """
     if not plain_password or not hashed_password:
         return False
     
     try:
-        return pwd_context.verify(plain_password, hashed_password)
+        return check_password_hash(hashed_password, plain_password)
     except Exception as e:
         logger.error(f"Password verification failure: {str(e)}")
         return False
@@ -118,7 +116,6 @@ def is_debug_enabled() -> bool:
 
 # Usage Example (Internal Logic Only)
 if __name__ == "__main__":
-    # This block is for testing purposes and ensures debug mode is handled correctly
     if is_debug_enabled():
         logger.debug("Security utility loaded in debug mode.")
     else:
