@@ -1,88 +1,101 @@
 import os
-import psycopg2
-from psycopg2 import errors
-from flask import Flask, request, jsonify
-from argon2 import PasswordHasher
-from email_validator import validate_email, EmailNotValidError
-
-# Configure application
-app = Flask(__name__)
-ph = PasswordHasher()
+import re
+from fastapi import FastAPI, HTTPException, Depends, status
+from pydantic import BaseModel, EmailStr, field_validator
+from sqlalchemy import create_engine, Column, Integer, String
+from sqlalchemy.ext.declarative import declarative_base
+from sqlalchemy.orm import sessionmaker, Session
+from sqlalchemy.exc import IntegrityError
+from werkzeug.security import generate_password_hash
 
 # Configuration from environment variables
 DATABASE_URL = os.environ.get("DATABASE_URL")
-# Debug mode is False by default
-DEBUG = os.environ.get("FLASK_DEBUG", "False").lower() == "true"
 
-def get_db_connection():
-    """Establish a connection to the database."""
-    return psycopg2.connect(DATABASE_URL)
+# Database Setup
+engine = create_engine(DATABASE_URL)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+Base = declarative_base()
 
-@app.route("/register", methods=["POST"])
-def register():
-    """
-    Handles user registration.
-    Expects JSON: {"email": "user@example.com", "password": "securepassword"}
-    """
-    # 1. Validate Request Body
-    data = request.get_json()
-    if not data:
-        return jsonify({"error": "Invalid request: Missing JSON body"}), 400
+# User Model matching the schema requirements
+class User(Base):
+    __tablename__ = "users"
+    id = Column(Integer, primary_key=True, index=True)
+    email = Column(String, unique=True, index=True, nullable=False)
+    username = Column(String, unique=True, index=True, nullable=False)
+    password_hash = Column(String, nullable=False)
 
-    email = data.get("email")
-    password = data.get("password")
-
-    # 2. Input Validation
-    if not email or not password:
-        return jsonify({"error": "Email and password are required"}), 400
-
-    # Validate email format
+# Dependency to get the database session
+def get_db():
+    db = SessionLocal()
     try:
-        # We don't perform DNS checks here to maintain performance and privacy
-        valid = validate_email(email, check_deliverability=False)
-        email = valid.email
-    except EmailNotValidError:
-        return jsonify({"error": "Invalid email format"}), 400
-
-    # Enforce minimum password security
-    if len(password) < 12:
-        return jsonify({"error": "Password must be at least 12 characters long"}), 400
-    if len(password) > 128:
-        return jsonify({"error": "Password exceeds maximum allowed length"}), 400
-
-    # 3. Secure Password Hashing
-    # Argon2 is the winner of the Password Hashing Competition (PHC)
-    password_hash = ph.hash(password)
-
-    # 4. Database Persistence
-    conn = None
-    try:
-        conn = get_db_connection()
-        with conn.cursor() as cur:
-            # Use parameterized query to prevent SQL injection
-            query = "INSERT INTO users (email, password_hash) VALUES (%s, %s);"
-            cur.execute(query, (email, password_hash))
-        
-        conn.commit()
-        return jsonify({"message": "User registered successfully"}), 201
-
-    except errors.UniqueViolation:
-        if conn:
-            conn.rollback()
-        return jsonify({"error": "An account with this email already exists"}), 409
-
-    except Exception as e:
-        if conn:
-            conn.rollback()
-        # Log the actual exception in a production monitoring tool, 
-        # but don't leak internals to the client.
-        return jsonify({"error": "An internal error occurred"}), 500
-
+        yield db
     finally:
-        if conn:
-            conn.close()
+        db.close()
+
+# FastAPI application initialization
+app = FastAPI(debug=False)
+
+class UserCreate(BaseModel):
+    """
+    Data Transfer Object for User Registration.
+    Ensures security policy synchronization for password complexity.
+    """
+    email: EmailStr
+    username: str
+    password: str
+
+    @field_validator("password")
+    @classmethod
+    def validate_password_complexity(cls, v: str) -> str:
+        if len(v) < 12:
+            raise ValueError("Password must be at least 12 characters long")
+        if len(v) > 128:
+            raise ValueError("Password must not exceed 128 characters")
+        if not any(c.isupper() for c in v):
+            raise ValueError("Password must contain at least one uppercase letter")
+        if not any(c.isdigit() for c in v):
+            raise ValueError("Password must contain at least one digit")
+        if not re.search(r"[!@#$%^&*(),.?\":{}|<>]", v):
+            raise ValueError("Password must contain at least one special character")
+        return v
+
+@app.post("/register", status_code=status.HTTP_201_CREATED)
+def register(user_in: UserCreate, db: Session = Depends(get_db)):
+    """
+    Handles user registration using FastAPI and SQLAlchemy.
+    Synchronized with the existing database schema and security policies.
+    """
+    try:
+        # Secure password hashing using Werkzeug's default algorithm
+        hashed_password = generate_password_hash(user_in.password)
+        
+        # Create and persist user while addressing the 'username' column requirement
+        new_user = User(
+            email=user_in.email,
+            username=user_in.username,
+            password_hash=hashed_password
+        )
+        
+        db.add(new_user)
+        db.commit()
+        return {"message": "User registered successfully"}
+
+    except IntegrityError:
+        db.rollback()
+        # Handle unique constraint violations for email or username to prevent duplicates
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account with this email or username already exists"
+        )
+    except Exception:
+        db.rollback()
+        # Generic internal error to prevent leaking sensitive system information
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="An internal error occurred"
+        )
 
 if __name__ == "__main__":
-    # Ensure production configuration
-    app.run(debug=DEBUG)
-遮罩
+    import uvicorn
+    # Production configuration: Debug mode is disabled
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 8000)))
