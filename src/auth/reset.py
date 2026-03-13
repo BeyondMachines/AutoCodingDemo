@@ -1,15 +1,16 @@
 import os
 import re
 import secrets
-import sqlite3
 import logging
 from datetime import datetime, timedelta
 from flask import Blueprint, request, jsonify
 from werkzeug.security import generate_password_hash
+from src.database import db
+from src.models import User
+from src.extensions import limiter
 
 # Configuration and Environment Setup
-DATABASE_URL = os.getenv("DATABASE_URL", "app.db")
-TOKEN_EXPIRY_HOURS = int(os.getenv("TOKEN_EXPIRY_HOURS", "1"))
+TOKEN_EXPIRY_HOURS = int(os.environ.get("TOKEN_EXPIRY_HOURS", "1"))
 MIN_PASSWORD_LENGTH = 12
 
 # Initialize Blueprint
@@ -19,23 +20,42 @@ reset_bp = Blueprint('password_reset', __name__)
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-def get_db_connection():
-    """Establish a connection to the database."""
-    conn = sqlite3.connect(DATABASE_URL)
-    conn.row_factory = sqlite3.Row
-    return conn
-
 def is_valid_email(email):
-    """Basic email validation regex."""
+    """
+    Standard email validation regex.
+    """
     if not email:
         return False
-    return bool(re.match(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$", email))
+    email_regex = r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$"
+    return bool(re.match(email_regex, email))
+
+def validate_password_complexity(password):
+    """
+    Enforces password complexity requirements:
+    - Minimum length of 12 characters
+    - At least one uppercase letter
+    - At least one lowercase letter
+    - At least one digit
+    - At least one special character
+    """
+    if len(password) < MIN_PASSWORD_LENGTH:
+        return False
+    if not any(c.isupper() for c in password):
+        return False
+    if not any(c.islower() for c in password):
+        return False
+    if not any(c.isdigit() for c in password):
+        return False
+    if not any(c in "!@#$%^&*()-_=+[]{}|;:,.<>?/" for c in password):
+        return False
+    return True
 
 @reset_bp.route('/password-reset/request', methods=['POST'])
+@limiter.limit("5 per hour")
 def request_reset():
     """
-    Generates a unique token for password reset and saves it via raw SQL.
-    Prevents account enumeration by returning a generic message.
+    Generates a unique token for password reset and saves it via SQLAlchemy ORM.
+    Prevents account enumeration by returning a generic message regardless of email existence.
     """
     data = request.get_json() or {}
     email = data.get('email', '').strip().lower()
@@ -46,38 +66,33 @@ def request_reset():
     if not is_valid_email(email):
         return jsonify(success_msg), 200
 
-    token = secrets.token_urlsafe(64)
-    expiry = datetime.utcnow() + timedelta(hours=TOKEN_EXPIRY_HOURS)
-
     try:
-        conn = get_db_connection()
-        cursor = conn.cursor()
+        # Integrated with SQLAlchemy ORM instead of raw sqlite3
+        user = User.query.filter_by(email=email).first()
         
-        # Raw SQL UPDATE to set the reset token and expiry
-        # We assume the table 'users' has columns 'reset_token' and 'reset_expiry'
-        cursor.execute(
-            "UPDATE users SET reset_token = ?, reset_expiry = ? WHERE email = ?",
-            (token, expiry.isoformat(), email)
-        )
-        
-        if cursor.rowcount > 0:
-            conn.commit()
-            # Production Note: Logic to send an actual email with the token would go here.
-            logger.info(f"Password reset token generated for user email hash: {hash(email)}")
+        if user:
+            token = secrets.token_urlsafe(64)
+            expiry = datetime.utcnow() + timedelta(hours=TOKEN_EXPIRY_HOURS)
+            
+            user.reset_token = token
+            user.reset_expiry = expiry
+            db.session.commit()
+            
+            # Logic to send an email with the token would go here in production
+            logger.info(f"Password reset initiated for user ID: {user.id}")
         
         return jsonify(success_msg), 200
 
-    except sqlite3.Error as e:
-        logger.error(f"Database error during reset request: {e}")
+    except Exception as e:
+        db.session.rollback()
+        logger.error(f"Error during reset request: {str(e)}")
         return jsonify({"error": "An internal error occurred"}), 500
-    finally:
-        if 'conn' in locals():
-            conn.close()
 
 @reset_bp.route('/password-reset/confirm', methods=['POST'])
+@limiter.limit("10 per hour")
 def confirm_reset():
     """
-    Verifies the token and updates the password using strong hashing.
+    Verifies the token and updates the password using complexity validation and strong hashing.
     """
     data = request.get_json() or {}
     token = data.get('token')
@@ -86,39 +101,37 @@ def confirm_reset():
     if not token:
         return jsonify({"error": "Token is required"}), 400
     
-    if not new_password or len(new_password) < MIN_PASSWORD_LENGTH:
-        return jsonify({"error": f"Password must be at least {MIN_PASSWORD_LENGTH} characters long"}), 400
+    # Enforce centralized complexity requirements
+    if not new_password or not validate_password_complexity(new_password):
+        return jsonify({
+            "error": f"Password must be at least {MIN_PASSWORD_LENGTH} characters and include "
+                     "uppercase, lowercase, digits, and special characters."
+        }), 400
 
     try:
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        now = datetime.utcnow().isoformat()
-
-        # Verify token exists and is not expired
-        cursor.execute(
-            "SELECT id FROM users WHERE reset_token = ? AND reset_expiry > ?",
-            (token, now)
-        )
-        user = cursor.fetchone()
+        now = datetime.utcnow()
+        # Verify token existence and expiry using SQLAlchemy
+        user = User.query.filter(
+            User.reset_token == token,
+            User.reset_expiry > now
+        ).first()
 
         if not user:
             return jsonify({"error": "Invalid or expired reset token"}), 400
 
-        # Secure password hashing (Werkzeug uses scrypt or pbkdf2:sha256 by default)
-        hashed_password = generate_password_hash(new_password)
-
-        # Update password and invalidate the used token
-        cursor.execute(
-            "UPDATE users SET password_hash = ?, reset_token = NULL, reset_expiry = NULL WHERE id = ?",
-            (hashed_password, user['id'])
-        )
-        conn.commit()
+        # Secure password hashing (Werkzeug default)
+        user.password_hash = generate_password_hash(new_password)
+        
+        # Invalidate the used token
+        user.reset_token = None
+        user.reset_expiry = None
+        
+        db.session.commit()
+        logger.info(f"Password successfully reset for user ID: {user.id}")
 
         return jsonify({"message": "Password has been successfully updated"}), 200
 
-    except sqlite3.Error as e:
-        logger.error(f"Database error during reset confirmation: {e}")
+    except Exception as e:
+        db.session.rollback()
+        logger.error(f"Error during reset confirmation: {str(e)}")
         return jsonify({"error": "An internal error occurred"}), 500
-    finally:
-        if 'conn' in locals():
-            conn.close()
