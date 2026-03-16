@@ -1,67 +1,78 @@
 import os
 import logging
 import requests
+from functools import wraps
 from flask import Flask, request, jsonify
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash
+from config import Config
 
 # Initialize Flask App
 app = Flask(__name__)
-
-# Security Configuration from Environment Variables
-app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY')
-app.config['UPLOAD_FOLDER'] = os.environ.get('UPLOAD_FOLDER', '/tmp/uploads')
-app.config['MAX_CONTENT_LENGTH'] = int(os.environ.get('MAX_CONTENT_LENGTH', 16 * 1024 * 1024))
-WEBHOOK_URL = os.environ.get('WEBHOOK_URL')
-
-# Validation for mandatory configuration
-if not app.config['SECRET_KEY']:
-    raise ValueError("No SECRET_KEY set for Flask application")
-
-# Ensure upload directory exists
-if not os.path.exists(app.config['UPLOAD_FOLDER']):
-    os.makedirs(app.config['UPLOAD_FOLDER'], mode=0o755)
+app.config.from_object(Config)
 
 # Setup Logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+# Ensure upload directory exists
+upload_folder = app.config.get('UPLOAD_FOLDER', '/tmp/uploads')
+if not os.path.exists(upload_folder):
+    os.makedirs(upload_folder, mode=0o755)
+
+def require_auth(f):
+    """
+    Decorator to protect endpoints with the project's standard authentication.
+    Expected Header: Authorization: Bearer <API_TOKEN>
+    """
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        auth_header = request.headers.get('Authorization')
+        api_token = app.config.get('API_TOKEN')
+        if not api_token or not auth_header or auth_header != f"Bearer {api_token}":
+            return jsonify({"error": "Unauthorized access"}), 401
+        return f(*args, **kwargs)
+    return decorated
+
 def trigger_webhook(filename):
     """
-    Sends a POST request to the configured webhook URL.
+    Sends a POST request to the configured webhook URL using validated config.
     """
-    if not WEBHOOK_URL:
-        logger.warning("Webhook notification skipped: WEBHOOK_URL not configured")
+    webhook_url = app.config.get('WEBHOOK_URL')
+    if not webhook_url:
+        logger.warning("Webhook notification skipped: WEBHOOK_URL not configured in Config class")
         return
 
     payload = {"filename": filename, "event": "file_upload_success"}
     try:
         # Secure timeout and status check
-        response = requests.post(WEBHOOK_URL, json=payload, timeout=10)
+        response = requests.post(webhook_url, json=payload, timeout=10)
         response.raise_for_status()
         logger.info(f"Webhook notification sent for {filename}")
     except requests.exceptions.RequestException as e:
         logger.error(f"Failed to send webhook notification: {str(e)}")
 
 @app.route('/register', methods=['POST'])
+@require_auth
 def register_user():
     """
-    Example endpoint demonstrating secure password hashing.
+    Endpoint for user registration, protected by authentication.
     """
     data = request.get_json()
     if not data or 'username' not in data or 'password' not in data:
         return jsonify({"error": "Invalid input"}), 400
 
-    # generate_password_hash uses PBKDF2 with SHA256 (or scrypt depending on version)
+    # Uses default Werkzeug hashing (PBKDF2/scrypt)
     hashed_password = generate_password_hash(data['password'])
     
-    # Logic to save user to DB would go here
+    # User persistence logic would follow
     return jsonify({"status": "user_created"}), 201
 
 @app.route('/upload', methods=['POST'])
+@require_auth
 def upload_file():
     """
-    Handles file upload, saves to disk, and triggers webhook.
+    Handles authenticated file upload with MIME type validation.
     """
     if 'file' not in request.files:
         return jsonify({"error": "No file part"}), 400
@@ -70,19 +81,22 @@ def upload_file():
     if file.filename == '':
         return jsonify({"error": "No selected file"}), 400
 
+    # MIME type validation to prevent malicious script uploads
+    allowed_mimetypes = app.config.get('ALLOWED_MIMETYPES', ['image/jpeg', 'image/png', 'application/pdf'])
+    if file.content_type not in allowed_mimetypes:
+        logger.warning(f"Blocked upload attempt with invalid MIME type: {file.content_type}")
+        return jsonify({"error": "Unsupported file type"}), 415
+
     # Input Validation: Sanitize filename
     filename = secure_filename(file.filename)
     if not filename:
         return jsonify({"error": "Invalid filename"}), 400
 
-    file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+    file_path = os.path.join(app.config.get('UPLOAD_FOLDER'), filename)
 
     try:
         # Save file to secure location
         file.save(file_path)
-
-        # Logic to save metadata to Database would go here
-        # db.session.add(FileRecord(filename=filename))
 
         # Notify via Webhook
         trigger_webhook(filename)
@@ -94,11 +108,9 @@ def upload_file():
         return jsonify({"error": "An internal error occurred"}), 500
 
 if __name__ == '__main__':
-    # Production deployment should use a WSGI server like Gunicorn
-    # Debug mode is explicitly disabled
+    # Debug mode is explicitly disabled for production safety
     app.run(
         host=os.environ.get('HOST', '0.0.0.0'),
         port=int(os.environ.get('PORT', 5000)),
         debug=False
     )
-切实
