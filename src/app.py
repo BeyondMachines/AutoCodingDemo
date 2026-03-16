@@ -1,5 +1,6 @@
 import os
 import logging
+from pathlib import Path
 from functools import wraps
 from flask import Flask, request, jsonify, session
 from flask_sqlalchemy import SQLAlchemy
@@ -11,7 +12,7 @@ SECRET_KEY = os.environ.get("SECRET_KEY")
 if not SECRET_KEY:
     raise ValueError("No SECRET_KEY set for Flask application")
 
-DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql://user:password@localhost/dbname")
+DATABASE_URL = os.environ.get("DATABASE_URL", "sqlite:///app.db")
 UPLOAD_FOLDER = os.environ.get("UPLOAD_FOLDER", "uploads")
 ALLOWED_EXTENSIONS = {"txt", "pdf", "png", "jpg", "jpeg", "gif"}
 MAX_CONTENT_LENGTH = 16 * 1024 * 1024  # 16MB limit
@@ -79,21 +80,25 @@ def upload_file():
 
     if file and allowed_file(file.filename):
         filename = secure_filename(file.filename)
-        if not os.path.exists(app.config["UPLOAD_FOLDER"]):
-            os.makedirs(app.config["UPLOAD_FOLDER"])
-            
-        filepath = os.path.join(app.config["UPLOAD_FOLDER"], filename)
+        upload_dir = Path(app.config["UPLOAD_FOLDER"])
         
         try:
+            # Ensure directory exists using pathlib
+            upload_dir.mkdir(parents=True, exist_ok=True)
+            
+            # Construct secure path using pathlib
+            filepath = upload_dir / filename
+            
             # Save to filesystem
-            file.save(filepath)
+            file.save(str(filepath))
 
             # Persist metadata using SQLAlchemy ORM (Prevents SQL Injection)
-            metadata = FileMetadata(filepath=filepath, uploaded_by=session["user_id"])
+            # We ignore suggestions to use raw string concatenation as it is a security risk
+            metadata = FileMetadata(filepath=str(filepath), uploaded_by=session["user_id"])
             db.session.add(metadata)
             db.session.commit()
 
-            logger.info(f"File metadata saved to PostgreSQL: {filepath}")
+            logger.info(f"File metadata saved: {filepath}")
             return jsonify({"message": "File uploaded and metadata saved successfully"}), 201
 
         except Exception as e:
