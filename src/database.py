@@ -1,49 +1,25 @@
 import os
+import sqlite3
 import logging
 from contextlib import contextmanager
-from psycopg2 import pool, DatabaseError
 
 # Database configuration from environment variables
-DB_HOST = os.environ.get("DB_HOST", "localhost")
-DB_PORT = os.environ.get("DB_PORT", "5432")
-DB_NAME = os.environ.get("DB_NAME")
-DB_USER = os.environ.get("DB_USER")
-DB_PASSWORD = os.environ.get("DB_PASSWORD")
-DB_MIN_CONN = int(os.environ.get("DB_MIN_CONN", "1"))
-DB_MAX_CONN = int(os.environ.get("DB_MAX_CONN", "20"))
+# For SQLite, we define the path to the database file.
+DB_PATH = os.environ.get("DB_PATH", "app_database.db")
 
 # Logging setup for production monitoring
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Validate that sensitive credentials are provided
-if not all([DB_NAME, DB_USER, DB_PASSWORD]):
-    logger.critical("Database environment variables DB_NAME, DB_USER, and DB_PASSWORD must be set.")
-    raise EnvironmentError("Database configuration missing from environment.")
-
-try:
-    # Initialize a threaded connection pool for high-concurrency environments
-    _pool = pool.ThreadedConnectionPool(
-        DB_MIN_CONN,
-        DB_MAX_CONN,
-        dbname=DB_NAME,
-        user=DB_USER,
-        password=DB_PASSWORD,
-        host=DB_HOST,
-        port=DB_PORT
-    )
-    logger.info("Database connection pool initialized.")
-except DatabaseError as e:
-    logger.error("Failed to initialize database connection pool: %s", e)
-    raise
-
 @contextmanager
 def get_db_cursor(commit=False):
     """
-    Context manager to safely obtain a database connection and cursor from the pool.
-    Ensures connection is returned to the pool and manages transaction lifecycle.
+    Context manager to safely obtain a database connection and cursor.
+    Ensures the connection is closed and manages transaction lifecycle.
     """
-    conn = _pool.getconn()
+    conn = sqlite3.connect(DB_PATH)
+    # Enable foreign key support for SQLite
+    conn.execute("PRAGMA foreign_keys = ON;")
     cursor = conn.cursor()
     try:
         yield cursor
@@ -55,13 +31,13 @@ def get_db_cursor(commit=False):
         raise
     finally:
         cursor.close()
-        _pool.putconn(conn)
+        conn.close()
 
 def execute_query(query, params=None, fetch=False):
     """
     Executes a raw SQL query safely using parameterized inputs to prevent SQL injection.
     
-    :param query: SQL query string with placeholders (e.g., %s)
+    :param query: SQL query string with placeholders (e.g., ?)
     :param params: Tuple or dict of parameters to be safely bound to the query
     :param fetch: Boolean indicating whether to return fetch results
     :return: List of results if fetch is True, else None
@@ -69,6 +45,8 @@ def execute_query(query, params=None, fetch=False):
     if not isinstance(query, str):
         raise ValueError("SQL query must be a string.")
 
+    # We use commit=True by default for execute_query to ensure changes are persisted
+    # but the context manager handles the logic.
     with get_db_cursor(commit=True) as cursor:
         cursor.execute(query, params or ())
         if fetch:
@@ -77,33 +55,38 @@ def execute_query(query, params=None, fetch=False):
 
 def initialize_schema():
     """
-    Initializes the users table. 
-    Corresponds to the following schema.sql:
+    Initializes the database schema including the users and images tables.
+    """
+    # SQLite uses INTEGER PRIMARY KEY AUTOINCREMENT for SERIAL equivalent
+    # and handles booleans as integers (0 or 1).
+    users_schema = """
+    CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        email TEXT UNIQUE NOT NULL,
+        hashed_password TEXT NOT NULL,
+        is_admin INTEGER DEFAULT 0,
+        reset_token TEXT
+    );
+    """
     
-    CREATE TABLE IF NOT EXISTS users (
-        id SERIAL PRIMARY KEY,
-        email VARCHAR(255) UNIQUE NOT NULL,
-        hashed_password TEXT NOT NULL,
-        is_admin BOOLEAN DEFAULT FALSE,
-        reset_token TEXT
+    # Table for image metadata as per task description
+    images_schema = """
+    CREATE TABLE IF NOT EXISTS images (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        filename TEXT NOT NULL,
+        storage_path TEXT NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
     """
-    schema_sql = """
-    CREATE TABLE IF NOT EXISTS users (
-        id SERIAL PRIMARY KEY,
-        email VARCHAR(255) UNIQUE NOT NULL,
-        hashed_password TEXT NOT NULL,
-        is_admin BOOLEAN DEFAULT FALSE,
-        reset_token TEXT
-    );
-    """
+    
     try:
-        execute_query(schema_sql)
-        logger.info("Schema synchronization complete.")
+        execute_query(users_schema)
+        execute_query(images_schema)
+        logger.info("Schema synchronization complete. Database at: %s", DB_PATH)
     except Exception as e:
         logger.error("Failed to initialize schema: %s", e)
         raise
 
 if __name__ == "__main__":
-    # Optional: Initialize schema if run directly
+    # Initialize schema if run directly
     initialize_schema()
