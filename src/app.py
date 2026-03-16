@@ -1,46 +1,73 @@
 import os
-import sqlite3
 import logging
-from flask import Flask, request, jsonify
+from functools import wraps
+from flask import Flask, request, jsonify, session
+from flask_sqlalchemy import SQLAlchemy
 from werkzeug.utils import secure_filename
+from werkzeug.security import generate_password_hash, check_password_hash
 
 # Configuration from environment variables
-DEBUG_MODE = os.getenv("FLASK_DEBUG", "False").lower() == "true"
-SECRET_KEY = os.getenv("SECRET_KEY")
-DATABASE_PATH = os.getenv("DATABASE_PATH", "metadata.db")
-UPLOAD_FOLDER = os.getenv("UPLOAD_FOLDER", "uploads")
-ALLOWED_EXTENSIONS = {"txt", "pdf", "png", "jpg", "jpeg", "gif"}
-
+SECRET_KEY = os.environ.get("SECRET_KEY")
 if not SECRET_KEY:
     raise ValueError("No SECRET_KEY set for Flask application")
 
+DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql://user:password@localhost/dbname")
+UPLOAD_FOLDER = os.environ.get("UPLOAD_FOLDER", "uploads")
+ALLOWED_EXTENSIONS = {"txt", "pdf", "png", "jpg", "jpeg", "gif"}
+MAX_CONTENT_LENGTH = 16 * 1024 * 1024  # 16MB limit
+
 app = Flask(__name__)
 app.config["SECRET_KEY"] = SECRET_KEY
+app.config["SQLALCHEMY_DATABASE_URI"] = DATABASE_URL
+app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
 app.config["UPLOAD_FOLDER"] = UPLOAD_FOLDER
-app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024  # 16MB limit
+
+db = SQLAlchemy(app)
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-def get_db_connection():
-    conn = sqlite3.connect(DATABASE_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+# Models
+class User(db.Model):
+    __tablename__ = 'users'
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(80), unique=True, nullable=False)
+    password_hash = db.Column(db.String(255), nullable=False)
 
-def init_db():
-    if not os.path.exists(UPLOAD_FOLDER):
-        os.makedirs(UPLOAD_FOLDER)
-    with get_db_connection() as conn:
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS file_metadata (id INTEGER PRIMARY KEY AUTOINCREMENT, filepath TEXT NOT NULL)"
-        )
-        conn.commit()
+class FileMetadata(db.Model):
+    __tablename__ = 'file_metadata'
+    id = db.Column(db.Integer, primary_key=True)
+    filepath = db.Column(db.String(255), nullable=False)
+    uploaded_by = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False)
 
 def allowed_file(filename):
     return "." in filename and filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS
 
+def login_required(f):
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if "user_id" not in session:
+            return jsonify({"error": "Authentication required"}), 401
+        return f(*args, **kwargs)
+    return decorated_function
+
+@app.route("/login", methods=["POST"])
+def login():
+    data = request.get_json()
+    if not data or not data.get("username") or not data.get("password"):
+        return jsonify({"error": "Missing credentials"}), 400
+    
+    user = User.query.filter_by(username=data["username"]).first()
+    if user and check_password_hash(user.password_hash, data["password"]):
+        session["user_id"] = user.id
+        return jsonify({"message": "Logged in successfully"}), 200
+    
+    return jsonify({"error": "Invalid credentials"}), 401
+
 @app.route("/upload", methods=["POST"])
+@login_required
 def upload_file():
     if "file" not in request.files:
         return jsonify({"error": "No file part"}), 400
@@ -51,38 +78,33 @@ def upload_file():
         return jsonify({"error": "No selected file"}), 400
 
     if file and allowed_file(file.filename):
-        # Validate and sanitize the filename
         filename = secure_filename(file.filename)
+        if not os.path.exists(app.config["UPLOAD_FOLDER"]):
+            os.makedirs(app.config["UPLOAD_FOLDER"])
+            
         filepath = os.path.join(app.config["UPLOAD_FOLDER"], filename)
         
         try:
-            # Save the file to the filesystem
+            # Save to filesystem
             file.save(filepath)
 
-            # Persist metadata using Raw SQL. 
-            # Security Note: Parameterized queries are used instead of string concatenation 
-            # to prevent SQL Injection, adhering to production-quality security standards.
-            with get_db_connection() as conn:
-                cursor = conn.cursor()
-                cursor.execute(
-                    "INSERT INTO file_metadata (filepath) VALUES (?)",
-                    (filepath,)
-                )
-                conn.commit()
+            # Persist metadata using SQLAlchemy ORM (Prevents SQL Injection)
+            metadata = FileMetadata(filepath=filepath, uploaded_by=session["user_id"])
+            db.session.add(metadata)
+            db.session.commit()
 
-            logger.info(f"File metadata saved: {filepath}")
+            logger.info(f"File metadata saved to PostgreSQL: {filepath}")
             return jsonify({"message": "File uploaded and metadata saved successfully"}), 201
 
-        except sqlite3.Error as e:
-            logger.error(f"Database error: {e}")
-            return jsonify({"error": "Internal server error"}), 500
         except Exception as e:
-            logger.error(f"Unexpected error: {e}")
+            db.session.rollback()
+            logger.error(f"Error during file upload: {str(e)}")
             return jsonify({"error": "Internal server error"}), 500
     
     return jsonify({"error": "File type not allowed"}), 400
 
 if __name__ == "__main__":
-    init_db()
-    # Debug mode is False by default
-    app.run(debug=DEBUG_MODE)
+    with app.app_context():
+        db.create_all()
+    # Debug mode is explicitly disabled for production quality
+    app.run(debug=False)
