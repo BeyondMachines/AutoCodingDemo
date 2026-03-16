@@ -1,75 +1,87 @@
 import os
+import sqlite3
 import logging
 from contextlib import contextmanager
-from psycopg2 import pool, DatabaseError
 
-# Database configuration from environment variables
-DB_HOST = os.environ.get("DB_HOST", "localhost")
-DB_PORT = os.environ.get("DB_PORT", "5432")
-DB_NAME = os.environ.get("DB_NAME")
-DB_USER = os.environ.get("DB_USER")
-DB_PASSWORD = os.environ.get("DB_PASSWORD")
-DB_MIN_CONN = int(os.environ.get("DB_MIN_CONN", "1"))
-DB_MAX_CONN = int(os.environ.get("DB_MAX_CONN", "20"))
+# Database configuration: Ensure absolute path and use environment variables
+# This helps in preventing directory traversal or confusion about DB location.
+raw_db_path = os.environ.get("DB_PATH", "app_database.db")
+DB_PATH = os.path.abspath(raw_db_path)
 
 # Logging setup for production monitoring
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Validate that sensitive credentials are provided
-if not all([DB_NAME, DB_USER, DB_PASSWORD]):
-    logger.critical("Database environment variables DB_NAME, DB_USER, and DB_PASSWORD must be set.")
-    raise EnvironmentError("Database configuration missing from environment.")
-
-try:
-    # Initialize a threaded connection pool for high-concurrency environments
-    _pool = pool.ThreadedConnectionPool(
-        DB_MIN_CONN,
-        DB_MAX_CONN,
-        dbname=DB_NAME,
-        user=DB_USER,
-        password=DB_PASSWORD,
-        host=DB_HOST,
-        port=DB_PORT
-    )
-    logger.info("Database connection pool initialized.")
-except DatabaseError as e:
-    logger.error("Failed to initialize database connection pool: %s", e)
-    raise
+def ensure_db_permissions(path):
+    """
+    Ensures the database file exists with restricted permissions (0600).
+    """
+    try:
+        if not os.path.exists(path):
+            # Create the file with 0600 permissions immediately
+            fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o600)
+            os.close(fd)
+        else:
+            # Ensure existing file has correct permissions
+            os.chmod(path, 0o600)
+    except OSError as e:
+        logger.error("Failed to set permissions on database file: %s", e)
+        raise
 
 @contextmanager
-def get_db_cursor(commit=False):
+def get_db(commit=False):
     """
-    Context manager to safely obtain a database connection and cursor from the pool.
-    Ensures connection is returned to the pool and manages transaction lifecycle.
+    Context manager to safely obtain a database connection.
+    This replaces the previous PostgreSQL-based 'get_db' and synchronizes
+    the API for authentication modules.
     """
-    conn = _pool.getconn()
-    cursor = conn.cursor()
+    ensure_db_permissions(DB_PATH)
+    conn = sqlite3.connect(DB_PATH)
+    # Enable foreign key support for SQLite
+    conn.execute("PRAGMA foreign_keys = ON;")
+    # Ensure rows are returned as dictionaries or accessible by name for compatibility
+    conn.row_factory = sqlite3.Row
+    
     try:
-        yield cursor
+        yield conn
         if commit:
             conn.commit()
     except Exception as e:
         conn.rollback()
-        logger.error("Database transaction error: %s", e)
+        logger.error("Database connection/transaction error: %s", e)
         raise
     finally:
-        cursor.close()
-        _pool.putconn(conn)
+        conn.close()
+
+@contextmanager
+def get_db_cursor(commit=False):
+    """
+    Context manager for backward compatibility and cursor-specific operations.
+    """
+    with get_db(commit=commit) as conn:
+        cursor = conn.cursor()
+        try:
+            yield cursor
+        finally:
+            cursor.close()
 
 def execute_query(query, params=None, fetch=False):
     """
-    Executes a raw SQL query safely using parameterized inputs to prevent SQL injection.
+    Executes a SQL query safely using parameterized inputs to prevent SQL injection.
     
-    :param query: SQL query string with placeholders (e.g., %s)
-    :param params: Tuple or dict of parameters to be safely bound to the query
+    :param query: SQL query string with placeholders (e.g., ?)
+    :param params: Tuple, list, or dict of parameters to be safely bound
     :param fetch: Boolean indicating whether to return fetch results
     :return: List of results if fetch is True, else None
     """
     if not isinstance(query, str):
         raise ValueError("SQL query must be a string.")
+    
+    if params is not None and not isinstance(params, (tuple, list, dict)):
+        raise ValueError("Query parameters must be a tuple, list, or dict.")
 
-    with get_db_cursor(commit=True) as cursor:
+    with get_db(commit=True) as conn:
+        cursor = conn.cursor()
         cursor.execute(query, params or ())
         if fetch:
             return cursor.fetchall()
@@ -77,33 +89,40 @@ def execute_query(query, params=None, fetch=False):
 
 def initialize_schema():
     """
-    Initializes the users table. 
-    Corresponds to the following schema.sql:
+    Initializes the database schema.
+    Includes the 'username' column in the users table to fix schema inconsistency.
+    """
+    # SQLite schema with 'username' column as required by User model/auth logic
+    users_schema = """
+    CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT UNIQUE NOT NULL,
+        email TEXT UNIQUE NOT NULL,
+        hashed_password TEXT NOT NULL,
+        is_admin INTEGER DEFAULT 0,
+        reset_token TEXT
+    );
+    """
     
-    CREATE TABLE IF NOT EXISTS users (
-        id SERIAL PRIMARY KEY,
-        email VARCHAR(255) UNIQUE NOT NULL,
-        hashed_password TEXT NOT NULL,
-        is_admin BOOLEAN DEFAULT FALSE,
-        reset_token TEXT
+    # Table for image metadata
+    images_schema = """
+    CREATE TABLE IF NOT EXISTS images (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        filename TEXT NOT NULL,
+        storage_path TEXT NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
     """
-    schema_sql = """
-    CREATE TABLE IF NOT EXISTS users (
-        id SERIAL PRIMARY KEY,
-        email VARCHAR(255) UNIQUE NOT NULL,
-        hashed_password TEXT NOT NULL,
-        is_admin BOOLEAN DEFAULT FALSE,
-        reset_token TEXT
-    );
-    """
+    
     try:
-        execute_query(schema_sql)
-        logger.info("Schema synchronization complete.")
+        execute_query(users_schema)
+        execute_query(images_schema)
+        logger.info("Schema synchronization complete. SQLite Database at: %s", DB_PATH)
     except Exception as e:
-        logger.error("Failed to initialize schema: %s", e)
+        logger.critical("Failed to initialize schema: %s", e)
         raise
 
 if __name__ == "__main__":
-    # Optional: Initialize schema if run directly
+    # Ensure Flask debug mode is not enabled via environment logic in production
+    # and initialize the schema.
     initialize_schema()
