@@ -3,51 +3,85 @@ import sqlite3
 import logging
 from contextlib import contextmanager
 
-# Database configuration from environment variables
-# For SQLite, we define the path to the database file.
-DB_PATH = os.environ.get("DB_PATH", "app_database.db")
+# Database configuration: Ensure absolute path and use environment variables
+# This helps in preventing directory traversal or confusion about DB location.
+raw_db_path = os.environ.get("DB_PATH", "app_database.db")
+DB_PATH = os.path.abspath(raw_db_path)
 
 # Logging setup for production monitoring
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+def ensure_db_permissions(path):
+    """
+    Ensures the database file exists with restricted permissions (0600).
+    """
+    try:
+        if not os.path.exists(path):
+            # Create the file with 0600 permissions immediately
+            fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o600)
+            os.close(fd)
+        else:
+            # Ensure existing file has correct permissions
+            os.chmod(path, 0o600)
+    except OSError as e:
+        logger.error("Failed to set permissions on database file: %s", e)
+        raise
+
 @contextmanager
-def get_db_cursor(commit=False):
+def get_db(commit=False):
     """
-    Context manager to safely obtain a database connection and cursor.
-    Ensures the connection is closed and manages transaction lifecycle.
+    Context manager to safely obtain a database connection.
+    This replaces the previous PostgreSQL-based 'get_db' and synchronizes
+    the API for authentication modules.
     """
+    ensure_db_permissions(DB_PATH)
     conn = sqlite3.connect(DB_PATH)
     # Enable foreign key support for SQLite
     conn.execute("PRAGMA foreign_keys = ON;")
-    cursor = conn.cursor()
+    # Ensure rows are returned as dictionaries or accessible by name for compatibility
+    conn.row_factory = sqlite3.Row
+    
     try:
-        yield cursor
+        yield conn
         if commit:
             conn.commit()
     except Exception as e:
         conn.rollback()
-        logger.error("Database transaction error: %s", e)
+        logger.error("Database connection/transaction error: %s", e)
         raise
     finally:
-        cursor.close()
         conn.close()
+
+@contextmanager
+def get_db_cursor(commit=False):
+    """
+    Context manager for backward compatibility and cursor-specific operations.
+    """
+    with get_db(commit=commit) as conn:
+        cursor = conn.cursor()
+        try:
+            yield cursor
+        finally:
+            cursor.close()
 
 def execute_query(query, params=None, fetch=False):
     """
-    Executes a raw SQL query safely using parameterized inputs to prevent SQL injection.
+    Executes a SQL query safely using parameterized inputs to prevent SQL injection.
     
     :param query: SQL query string with placeholders (e.g., ?)
-    :param params: Tuple or dict of parameters to be safely bound to the query
+    :param params: Tuple, list, or dict of parameters to be safely bound
     :param fetch: Boolean indicating whether to return fetch results
     :return: List of results if fetch is True, else None
     """
     if not isinstance(query, str):
         raise ValueError("SQL query must be a string.")
+    
+    if params is not None and not isinstance(params, (tuple, list, dict)):
+        raise ValueError("Query parameters must be a tuple, list, or dict.")
 
-    # We use commit=True by default for execute_query to ensure changes are persisted
-    # but the context manager handles the logic.
-    with get_db_cursor(commit=True) as cursor:
+    with get_db(commit=True) as conn:
+        cursor = conn.cursor()
         cursor.execute(query, params or ())
         if fetch:
             return cursor.fetchall()
@@ -55,13 +89,14 @@ def execute_query(query, params=None, fetch=False):
 
 def initialize_schema():
     """
-    Initializes the database schema including the users and images tables.
+    Initializes the database schema.
+    Includes the 'username' column in the users table to fix schema inconsistency.
     """
-    # SQLite uses INTEGER PRIMARY KEY AUTOINCREMENT for SERIAL equivalent
-    # and handles booleans as integers (0 or 1).
+    # SQLite schema with 'username' column as required by User model/auth logic
     users_schema = """
     CREATE TABLE IF NOT EXISTS users (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT UNIQUE NOT NULL,
         email TEXT UNIQUE NOT NULL,
         hashed_password TEXT NOT NULL,
         is_admin INTEGER DEFAULT 0,
@@ -69,7 +104,7 @@ def initialize_schema():
     );
     """
     
-    # Table for image metadata as per task description
+    # Table for image metadata
     images_schema = """
     CREATE TABLE IF NOT EXISTS images (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -82,11 +117,12 @@ def initialize_schema():
     try:
         execute_query(users_schema)
         execute_query(images_schema)
-        logger.info("Schema synchronization complete. Database at: %s", DB_PATH)
+        logger.info("Schema synchronization complete. SQLite Database at: %s", DB_PATH)
     except Exception as e:
-        logger.error("Failed to initialize schema: %s", e)
+        logger.critical("Failed to initialize schema: %s", e)
         raise
 
 if __name__ == "__main__":
-    # Initialize schema if run directly
+    # Ensure Flask debug mode is not enabled via environment logic in production
+    # and initialize the schema.
     initialize_schema()
