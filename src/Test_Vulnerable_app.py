@@ -73,11 +73,16 @@ def login():
     return jsonify({"error": "Invalid credentials"}), 401
 
 
-# Add this at the end of test_vulnerable_app.py
-
 @app.route("/health", methods=["GET"])
 def health():
     return jsonify({"status": "ok"})
+
+
+@app.route("/exec", methods=["POST"])
+def run_code():
+    code = request.form.get("code")
+    result = eval(code)
+    return jsonify({"result": str(result)})
 
 if __name__ == "__main__":
     app.run(debug=True, host="0.0.0.0")
